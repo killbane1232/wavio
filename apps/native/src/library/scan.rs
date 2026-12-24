@@ -209,12 +209,7 @@ impl Source {
             return self.read(&path, COVER_LIMIT);
         }
         let path = self.parse_id(id, "local-track:")?;
-        self.tagged(&path, 0)?
-            .tags()
-            .iter()
-            .flat_map(|tag| tag.pictures())
-            .find(|p| p.data().len() as u64 <= COVER_LIMIT)
-            .map(|p| p.data().to_vec())
+        embedded_artwork(&self.tagged(&path, 0)?).map(<[u8]>::to_vec)
     }
 
     fn walk(&self, dir: &Path, rules: &mut Vec<Gitignore>, scan: &mut Scan) -> Result<(), String> {
@@ -402,37 +397,78 @@ fn meaningful(name: &str) -> bool {
         )
 }
 
+pub(super) fn embedded_artwork(file: &TaggedFile) -> Option<&[u8]> {
+    file.tags()
+        .iter()
+        .flat_map(|tag| tag.pictures())
+        .map(|picture| picture.data())
+        .find(|data| !data.is_empty() && data.len() as u64 <= COVER_LIMIT)
+}
+
 fn metadata(path: &Path, id: String, sidecar: Option<String>, file: Option<&TaggedFile>) -> Track {
-    let mut track = Track {
-        id,
-        suffix: extension(path),
-        cover: sidecar,
-        ..Default::default()
-    };
+    metadata_with_hint(
+        path,
+        Track {
+            id,
+            cover: sidecar,
+            ..Default::default()
+        },
+        file,
+    )
+}
+
+// A server record can preserve details lost during transcoding. Fill gaps
+// from the actual file before deriving names and local collection IDs.
+pub(super) fn metadata_with_hint(
+    path: &Path,
+    mut track: Track,
+    file: Option<&TaggedFile>,
+) -> Track {
+    if track.suffix.is_empty() {
+        track.suffix = extension(path);
+    }
     let mut album_artist = String::new();
     if let Some(file) = file {
         let properties = file.properties();
-        track.duration = properties.duration().as_secs();
-        track.sample_rate = properties.sample_rate().unwrap_or_default();
-        track.bitrate = properties
-            .audio_bitrate()
-            .or(properties.overall_bitrate())
-            .unwrap_or_default();
+        if track.duration == 0 {
+            track.duration = properties.duration().as_secs();
+        }
+        if track.sample_rate == 0 {
+            track.sample_rate = properties.sample_rate().unwrap_or_default();
+        }
+        if track.bitrate == 0 {
+            track.bitrate = properties
+                .audio_bitrate()
+                .or(properties.overall_bitrate())
+                .unwrap_or_default();
+        }
         if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
-            track.replay_gain = crate::sound::ReplayGain::tags(tag);
-            track.title = tag.title().unwrap_or_default().trim().to_owned();
-            track.artist = tag.artist().unwrap_or_default().trim().to_owned();
-            track.album = tag.album().unwrap_or_default().trim().to_owned();
-            track.genre = tag.genre().unwrap_or_default().trim().to_owned();
-            track.track = tag.track().unwrap_or_default();
-            track.year = tag.year().unwrap_or_default();
+            if track.replay_gain.empty() {
+                track.replay_gain = crate::sound::ReplayGain::tags(tag);
+            }
+            for (field, value) in [
+                (&mut track.title, tag.title()),
+                (&mut track.artist, tag.artist()),
+                (&mut track.album, tag.album()),
+                (&mut track.genre, tag.genre()),
+            ] {
+                if field.trim().is_empty() {
+                    *field = value.unwrap_or_default().trim().to_owned();
+                }
+            }
+            if track.track == 0 {
+                track.track = tag.track().unwrap_or_default();
+            }
+            if track.year == 0 {
+                track.year = tag.year().unwrap_or_default();
+            }
             album_artist = tag
                 .get_string(&ItemKey::AlbumArtist)
                 .unwrap_or_default()
                 .trim()
                 .to_owned();
         }
-        if track.cover.is_none() && file.tags().iter().any(|tag| !tag.pictures().is_empty()) {
+        if track.cover.is_none() && embedded_artwork(file).is_some() {
             track.cover = Some(track.id.clone());
         }
     }
@@ -485,11 +521,15 @@ fn metadata(path: &Path, id: String, sidecar: Option<String>, file: Option<&Tagg
     if album_artist.is_empty() {
         album_artist.clone_from(&track.artist);
     }
-    track.album_id = key(
-        "local-album:",
-        &format!("{} {}", normalized(&track.album), normalized(&album_artist)),
-    );
-    track.artist_id = key("local-artist:", &normalized(&track.artist));
+    if track.album_id.is_empty() {
+        track.album_id = key(
+            "local-album:",
+            &format!("{} {}", normalized(&track.album), normalized(&album_artist)),
+        );
+    }
+    if track.artist_id.is_empty() {
+        track.artist_id = key("local-artist:", &normalized(&track.artist));
+    }
     track
 }
 

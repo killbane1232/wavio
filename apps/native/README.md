@@ -73,9 +73,18 @@ Preferences, per-account data and optional remembered credentials live in privat
 
 Automatic transfers, queue synchronization and processing commands forwarded from the Android service depend on the Rust event loop. They can pause while the activity is suspended. There is no independent WorkManager job. The Android audio service handles playback of the prepared queue.
 
+## Bringing downloads from Wavio
+
+Sign in to the same server and account in Rustio. Open **Settings → Downloads and offline**.
+
+- **Import from Wavio** reads a selected folder. Choose an accessible Wavio downloads directory, a copy of `offline/<scope>`, or the folder containing an export from Wavio. If the tree has multiple account folders, choose the one to import. Confirm the file count and size. Rustio copies tracks into the current download location without deleting the originals. Existing downloads are skipped. You can cancel between files or while copying and repeat the import later.
+- **Restore from Wavio backup** is available for a server account. Use Wavio's built-in backup export and pick the original JSON file on Android. On desktop choose a folder with the `wavio-backup-*.json` file. Select the corresponding account and confirm downloading missing songs. The backup only supplies the list of tracks. Downloads follow Rustio's network and format preferences and require the tracks to remain on that server. No Wavio login, password or other settings are restored. To match an accessible folder to the original server IDs, put the backup alongside its files before selecting the folder.
+
+Android isolates each app's private storage. A different signing certificate prevents updating an installed Wavio with a custom build. Keep the original app installed until you have verified your library. The source in `apps/mobile` also provides a dedicated **Transfer downloads to Rustio** action for Wavio builds that include it. For installations without that feature use the ordinary JSON backup or a shared folder.
+
 ## Remaining work
 
-The client has no migration from MMKV and no compatibility with existing Wavio backups. It still needs iOS support, SMB, SSO, advanced connection and certificate settings, full casting and jukebox support, Android Auto, widgets and launcher shortcuts. The output button opens the system output chooser. File access on Android uses shared audio permissions and may omit sidecar files or locations that require a Storage Access Framework grant.
+The client does not migrate MMKV or restore entire Wavio backups. It still needs iOS support, SMB, SSO, advanced connection and certificate settings, full casting and jukebox support, Android Auto, widgets and launcher shortcuts. The output button opens the system output chooser. File access on Android uses shared audio permissions and may omit sidecar files or locations that require a Storage Access Framework grant.
 
 Other gaps include backup scheduling, complex playlist editing, some dynamic home recommendations, statistics, Last.fm, ListenBrainz, Audiobookshelf, gPodder, full AudioMuse integration and download managers. Layouts, gestures, accessibility and platform behavior still need comparison with the release app.
 

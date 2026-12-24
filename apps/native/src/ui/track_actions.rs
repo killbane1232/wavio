@@ -154,7 +154,11 @@ impl Rustio {
             app.persist();
             app.tell(app.t("tracks.rateSuccessMessage").to_owned());
         };
-        if let Some(client) = self.client().cloned() {
+        if let Some(client) = self
+            .client()
+            .filter(|_| !id.starts_with("rustio-import:"))
+            .cloned()
+        {
             if self.offline {
                 self.stage_change(crate::offline::Change::Rate(id, value));
                 done(self, Ok(()));

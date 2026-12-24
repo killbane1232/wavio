@@ -163,6 +163,7 @@ impl Navigation {
 
 pub struct Rustio {
     pub updates: crate::updates::State,
+    pub migration: crate::migration::Import,
     pub transfers: crate::offline::Transfers,
     pub(crate) sound_state: crate::sound::State,
     pub(crate) player_ui: crate::player::State,
@@ -220,6 +221,7 @@ impl Rustio {
         }
         let mut app = Self {
             updates: Default::default(),
+            migration: Default::default(),
             transfers: Default::default(),
             sound_state: Default::default(),
             player_ui: Default::default(),
@@ -400,6 +402,7 @@ impl Rustio {
     fn enter(&mut self, client: Option<Client>, files: Library, tracks: Vec<Track>) {
         self.jobs.reset();
         self.updates = Default::default();
+        self.migration = Default::default();
         self.jobs.flush_writes();
         self.audio.set_scope(&files.scope());
         self.account =
@@ -435,6 +438,7 @@ impl Rustio {
         self.status = Default::default();
         self.jobs.reset();
         self.updates = Default::default();
+        self.migration = Default::default();
         self.catalog = None;
         self.nav = Navigation::default();
         self.account = Account::default();
@@ -630,6 +634,8 @@ impl Rustio {
         self.offline_tick();
         self.player_tick();
         self.update_tick();
+        #[cfg(target_os = "android")]
+        self.poll_import();
         if audio::back_pressed() || self.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if egui::Popup::is_any_open(&self.ctx) {
                 egui::Popup::close_all(&self.ctx);

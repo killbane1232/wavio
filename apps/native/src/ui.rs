@@ -5,6 +5,7 @@ mod collection;
 mod folders;
 mod login;
 mod media;
+mod migration;
 mod offline;
 mod playback_settings;
 mod player;

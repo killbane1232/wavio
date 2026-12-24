@@ -3,8 +3,11 @@ mod appearance;
 mod audio;
 mod backend;
 mod catalog;
+#[cfg(target_os = "android")]
+mod import_android;
 mod library;
 mod lyrics;
+mod migration;
 mod offline;
 mod platform;
 mod player;

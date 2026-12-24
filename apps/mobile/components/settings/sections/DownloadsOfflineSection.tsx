@@ -8,6 +8,7 @@ import AutoDownloadExclusionsSheet, {
   useAutoDownloadExclusions,
 } from "@/components/settings/AutoDownloadExclusionsSheet";
 import AutoDownloadPlaylistsSheet from "@/components/settings/AutoDownloadPlaylistsSheet";
+import ExportDownloadsRow from "@/components/settings/ExportDownloadsRow";
 import OptionsBottomSheetModal from "@/components/settings/OptionsBottomSheetModal";
 import {
   SettingsActionRow,
@@ -793,6 +794,7 @@ export default function DownloadsOfflineSection() {
           onPress={() => bottomSheetDownloadLocationModalRef.current?.present()}
           error={downloadLocationError}
         />
+        <ExportDownloadsRow count={downloadedTracksCount} />
         <SettingsToggleRow
           label={t("app.settings.offlineSettings.autoSignOutLabel")}
           description={t("app.settings.offlineSettings.autoSignOutDescription")}

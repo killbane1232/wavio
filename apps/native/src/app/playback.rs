@@ -262,9 +262,14 @@ impl Rustio {
                         && (bitrate == 0 || track.bitrate > 0 && track.bitrate <= bitrate);
                     let stream = c
                         .files
-                        .playable_stream(&track, prefer_stream && original, policy)
+                        .playable_stream(
+                            &track,
+                            prefer_stream && original && !track.imported(),
+                            policy,
+                        )
                         .or_else(|| match direct {
                             Some(url) => public_stream(&url),
+                            None if track.imported() => None,
                             None => c.client.as_ref().map(|s| {
                                 transcode =
                                     crate::sound::transcodes(s.kind(), &track, &format, bitrate);
@@ -435,6 +440,7 @@ impl Rustio {
     }
     fn report(&mut self, id: String, submission: bool) {
         if self.prefs.scrobble
+            && !id.starts_with("rustio-import:")
             && !self.account.queue.current().is_some_and(|t| t.spoken())
             && !self.account.streams.contains_key(&id)
             && let Some(c) = self.client().cloned()
@@ -568,7 +574,7 @@ impl Rustio {
     }
 
     pub fn star(&mut self, kind: ItemKind, id: String, initial: bool) {
-        if self.client().is_some() && self.offline {
+        if self.client().is_some() && !id.starts_with("rustio-import:") && self.offline {
             self.enqueue_star(kind, id, initial);
             return;
         }
@@ -582,7 +588,7 @@ impl Rustio {
             if kind == ItemKind::Track {
                 app.account.queue.set_starred(&id, value);
             }
-            let remote = app.client().is_some();
+            let remote = app.client().is_some() && !id.starts_with("rustio-import:");
             app.account.set_starred(kind, id.clone(), value, remote);
             if remote {
                 app.favorites.insert((kind, id), value);
@@ -599,7 +605,11 @@ impl Rustio {
             }
             app.persist();
         };
-        if let Some(client) = self.client().cloned() {
+        if let Some(client) = self
+            .client()
+            .filter(|_| !request_id.starts_with("rustio-import:"))
+            .cloned()
+        {
             self.jobs.run(
                 Group::Browse,
                 move || client.star(kind, &request_id, value),

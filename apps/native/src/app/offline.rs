@@ -186,6 +186,7 @@ impl Rustio {
             self.prefetch(&c);
         }
         if self.transfers.active
+            || matches!(self.migration.phase, crate::migration::Phase::Copying(_))
             || self.transfers.fetching
             || self.transfers.retry_at.is_some_and(|t| now < t)
         {
@@ -375,7 +376,7 @@ impl Rustio {
             .iter()
             .skip(index + 1)
             .take(count)
-            .filter(|t| !t.spoken() && !self.account.streams.contains_key(&t.id));
+            .filter(|t| !t.spoken() && !t.imported() && !self.account.streams.contains_key(&t.id));
         let ids = upcoming.clone().map(|t| t.id.clone()).collect::<Vec<_>>();
         let (format, rate) = self.prefs.sound.stream(platform::network().cellular());
         let budget = self.prefs.downloads.budget();

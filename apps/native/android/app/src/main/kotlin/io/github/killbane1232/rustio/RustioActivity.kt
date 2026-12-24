@@ -3,21 +3,26 @@ package io.github.killbane1232.rustio
 import android.Manifest
 import android.app.NativeActivity
 import android.content.ComponentName
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.database.Cursor
 import android.graphics.PixelFormat
 import android.media.MediaRouter2
 import android.media.audiofx.AudioEffect
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Network
+import android.net.Uri
 import android.view.HapticFeedbackConstants
 import android.view.WindowManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import android.provider.Settings
 import android.text.InputType
 import android.view.KeyEvent
@@ -33,7 +38,13 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat.Type
 import androidx.media3.common.util.UnstableApi
 import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
+
+private const val PICK_IMPORT_FOLDER = 0x5741
+private const val PICK_IMPORT_BACKUP = 0x5742
 
 @UnstableApi
 class RustioActivity : NativeActivity() {
@@ -131,6 +142,55 @@ class RustioActivity : NativeActivity() {
 
     fun downloadDirs(): String = getExternalFilesDirs(null)
         .filterNotNull().filter { it.canWrite() }.joinToString("\n") { it.absolutePath }
+
+    private val choosingFolder = Any()
+    private val folderResult = AtomicReference<Any?>()
+
+    fun chooseImportSource(backup: Boolean): Boolean {
+        if (isFinishing || isDestroyed || !folderResult.compareAndSet(null, choosingFolder)) return false
+        runOnUiThread {
+            try {
+                // Downloads itself cannot be granted as a tree on Android 11+.
+                val intent = if (backup) {
+                    Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        // Some providers classify JSON exports as text or binary data.
+                        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
+                            "application/json", "text/json", "text/plain", "application/octet-stream"
+                        ))
+                    }
+                } else Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                startActivityForResult(intent, if (backup) PICK_IMPORT_BACKUP else PICK_IMPORT_FOLDER)
+            } catch (_: Exception) {
+                folderResult.set("Cannot open the Android document picker")
+            }
+        }
+        return true
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val backup = requestCode == PICK_IMPORT_BACKUP
+        if (!backup && requestCode != PICK_IMPORT_FOLDER) return
+        val selected = data?.data
+        val result: Any = when {
+            resultCode == RESULT_CANCELED -> ""
+            resultCode != RESULT_OK || selected == null ||
+                selected.scheme != ContentResolver.SCHEME_CONTENT -> "Invalid document selection"
+            !backup && !DocumentsContract.isTreeUri(selected) -> "Invalid folder selection"
+            else -> ImportFolder(applicationContext.contentResolver, selected, backup)
+        }
+        folderResult.compareAndSet(choosingFolder, result)
+    }
+
+    // JNI returns null while waiting, an empty string on cancellation, or the tree/error.
+    fun pollImportFolder(): Any? {
+        val result = folderResult.get() ?: return null
+        if (result === choosingFolder || !folderResult.compareAndSet(result, null)) return null
+        return result
+    }
 
     fun setHttp3(enabled: Boolean) {
         expo.modules.httpstack.HttpStack.configure(applicationContext, enabled)
@@ -239,6 +299,85 @@ class RustioActivity : NativeActivity() {
     }
 
     fun playback(): LongArray = service?.snapshot ?: LongArray(7)
+}
+
+// Only the application resolver survives the picker. No persistent grant or write access.
+private class ImportFolder(
+    private val resolver: ContentResolver,
+    private val selected: Uri,
+    private val backup: Boolean
+) {
+    private val files = ConcurrentHashMap.newKeySet<String>()
+
+    fun scan(): Any = Scan()
+
+    fun open(key: String): Int {
+        require(key in files)
+        val uri = if (backup) selected else DocumentsContract.buildDocumentUriUsingTree(selected, key)
+        return checkNotNull(resolver.openFileDescriptor(uri, "r")).use { it.detachFd() }
+    }
+
+    // Keep document IDs opaque. All provider requests remain scoped to the selected tree.
+    private inner class Scan : AutoCloseable {
+        private val root = if (backup) "wavio-backup-selected.json"
+            else DocumentsContract.getTreeDocumentId(selected)
+        private val seen = hashSetOf(root)
+        private val pending = ArrayDeque<Pair<String, String>>().apply { add(root to "") }
+        private val columns = arrayOf(
+            Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE
+        )
+        private var cursor: Cursor? = null
+        private var prefix = ""
+
+        fun page(): String? {
+            val rows = cursor ?: run {
+                if (pending.isEmpty()) return null
+                val (parent, path) = pending.removeLast()
+                if (backup) {
+                    // This capability grants a single file, never its parent or siblings.
+                    files.add(root)
+                    return JSONArray().put(JSONArray().put(root).put(root).put(JSONObject.NULL)).toString()
+                }
+                prefix = path
+                val uri = DocumentsContract.buildChildDocumentsUriUsingTree(selected, parent)
+                checkNotNull(resolver.query(uri, columns, null, null, null)).also { cursor = it }
+            }
+            val idColumn = rows.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
+            val nameColumn = rows.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)
+            val typeColumn = rows.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)
+            val sizeColumn = rows.getColumnIndex(Document.COLUMN_SIZE)
+            val page = JSONArray()
+            for (i in 0 until 256) {
+                if (!rows.moveToNext()) {
+                    // A cloud provider may have returned an incomplete listing.
+                    check(!rows.extras.getBoolean(DocumentsContract.EXTRA_LOADING))
+                    close()
+                    break
+                }
+                val id = rows.getString(idColumn) ?: continue
+                val name = rows.getString(nameColumn) ?: continue
+                if (name.isEmpty() || name == "." || name == ".." ||
+                    '/' in name || '\\' in name || '\u0000' in name) continue
+                if (id.isEmpty() || !seen.add(id)) continue
+                val path = prefix + name
+                if (rows.getString(typeColumn) == Document.MIME_TYPE_DIR) {
+                    pending.addLast(id to "$path/")
+                } else {
+                    files.add(id)
+                    val size = if (sizeColumn < 0 || rows.isNull(sizeColumn)) null
+                        else rows.getLong(sizeColumn).takeIf { it >= 0 }
+                    page.put(JSONArray().put(id).put(path).put(size ?: JSONObject.NULL))
+                }
+            }
+            return page.toString()
+        }
+
+        override fun close() {
+            cursor?.close()
+            cursor = null
+        }
+    }
 }
 
 private class Editor(context: Context, private val edit: (String) -> Unit) : View(context) {

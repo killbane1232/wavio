@@ -543,6 +543,7 @@ impl Rustio {
         }
         section_title(ui, &label_for(&self.strings, "manageDownloads"));
         self.download_usage(ui);
+        self.import_settings(ui);
         if action(
             ui,
             "refresh-cw",

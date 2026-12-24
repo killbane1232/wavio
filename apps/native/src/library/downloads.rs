@@ -1,6 +1,7 @@
-use super::{Library, Source};
+use super::{Library, Source, scan};
 use crate::backend::{Stream, Track};
 use crate::offline::{CachePolicy, Owner, Settings};
+use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use reqwest::{StatusCode, blocking::Client, header::CONTENT_TYPE, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -8,7 +9,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use url::Url;
 
@@ -95,12 +99,137 @@ fn digest(id: &str) -> String {
 }
 
 fn error(e: io::Error) -> String {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    ) {
+        return "Storage full".into();
+    }
     e.to_string()
 }
 
 fn playable(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
+// Read the container from the staged bytes. A download can be transcoded
+// even when its original filename and the server metadata still say FLAC.
+fn imported_format(
+    file: &Path,
+    path: &Path,
+    hint: &mut Track,
+) -> Result<(String, Option<TaggedFile>), String> {
+    let extension = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let mut source = File::open(file).map_err(error)?;
+    if let Ok(tagged) = lofty::read_from(&mut source)
+        && (tagged
+            .properties()
+            .sample_rate()
+            .is_some_and(|rate| rate > 0)
+            || !tagged.properties().duration().is_zero())
+    {
+        let kind = tagged.file_type();
+        let format = if FileType::from_ext(&extension) == Some(kind) {
+            extension
+        } else {
+            match kind {
+                FileType::Aac => "aac",
+                FileType::Aiff => "aiff",
+                FileType::Ape => "ape",
+                FileType::Flac => "flac",
+                FileType::Mpeg => "mp3",
+                FileType::Mp4 => "m4a",
+                FileType::Opus => "opus",
+                FileType::Vorbis => "ogg",
+                FileType::Wav => "wav",
+                FileType::WavPack => "wv",
+                _ => return Err("Invalid audio".into()),
+            }
+            .into()
+        };
+        return Ok((format, Some(tagged)));
+    }
+
+    // Require a recognizable audio stream even for containers outside Lofty.
+    let rate = match extension.as_str() {
+        "webm" | "mka" => matroska_rate(File::open(file).map_err(error)?),
+        "wma" => asf_rate(source),
+        _ => None,
+    }
+    .ok_or("Invalid audio")?;
+    if hint.sample_rate == 0 {
+        hint.sample_rate = rate;
+    }
+    Ok((extension, None))
+}
+
+fn matroska_rate(file: File) -> Option<u32> {
+    use symphonia::core::{io::MediaSourceStream, probe::Hint};
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut format = symphonia::default::get_probe()
+        .format(
+            &Hint::new(),
+            stream,
+            &Default::default(),
+            &Default::default(),
+        )
+        .ok()?
+        .format;
+    let (id, rate) = format.tracks().iter().find_map(|track| {
+        let rate = track.codec_params.sample_rate?;
+        (rate > 0).then_some((track.id, rate))
+    })?;
+    for _ in 0..256 {
+        let packet = format.next_packet().ok()?;
+        if packet.track_id() == id && !packet.buf().is_empty() {
+            return Some(rate);
+        }
+    }
+    None
+}
+
+// ASF 01.20.05, sections 3, 9.1 and 10. Only inspect the fixed header,
+// Stream Properties and WAVEFORMATEX. Skip artwork and unknown objects by
+// their bounded lengths instead of buffering the header or media packets.
+fn asf_rate(mut file: File) -> Option<u32> {
+    use std::io::{Seek, SeekFrom};
+    const HEADER: [u8; 16] = 0x3026b275_8e66_cf11_a6d9_00aa0062ce6cu128.to_be_bytes();
+    const STREAM: [u8; 16] = 0x9107dcb7_b7a9_cf11_8ee6_00c00c205365u128.to_be_bytes();
+    const AUDIO: [u8; 16] = 0x409e69f8_4d5b_cf11_a8fd_00805f5c442bu128.to_be_bytes();
+    let mut header = [0; 30];
+    file.rewind().ok()?;
+    file.read_exact(&mut header).ok()?;
+    let end = u64::from_le_bytes(header[16..24].try_into().ok()?);
+    if header[..16] != HEADER || end >= file.metadata().ok()?.len() {
+        return None;
+    }
+    let count = u32::from_le_bytes(header[24..28].try_into().ok()?);
+    let mut pos = 30;
+    for _ in 0..count.min(4096) {
+        let mut object = [0; 24];
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        file.read_exact(&mut object).ok()?;
+        let size = u64::from_le_bytes(object[16..].try_into().ok()?);
+        pos = pos.checked_add(size)?;
+        if size < 24 || pos > end {
+            return None;
+        }
+        if object[..16] == STREAM && size >= 96 {
+            let mut props = [0; 72];
+            file.read_exact(&mut props).ok()?;
+            if props[..16] == AUDIO {
+                let channels = u16::from_le_bytes(props[56..58].try_into().ok()?);
+                let rate = u32::from_le_bytes(props[58..62].try_into().ok()?);
+                return (channels > 0 && rate > 0).then_some(rate);
+            }
+        }
+    }
+    None
 }
 
 fn audio_request(stream: &Stream) -> Result<reqwest::blocking::Response, String> {
@@ -226,7 +355,6 @@ impl Downloads {
         cover: Option<&[u8]>,
         active: impl Fn() -> bool,
     ) -> io::Result<()> {
-        let track = &record.track;
         fs::create_dir_all(&self.dir)?;
         let stage = tempfile::tempdir_in(&self.dir)?;
         let mut output = File::create(stage.path().join(record.filename()))?;
@@ -239,16 +367,31 @@ impl Downloads {
             ));
         }
         output.sync_all()?;
-        crate::storage::write(&stage.path().join("track.json"), record)?;
+        self.publish(stage.path(), record, cover, active, false)
+            .map(|_| ())
+    }
+
+    fn publish(
+        &self,
+        stage: &Path,
+        record: &Record,
+        cover: Option<&[u8]>,
+        active: impl Fn() -> bool,
+        importing: bool,
+    ) -> io::Result<bool> {
+        let track = &record.track;
+        crate::storage::write(&stage.join("track.json"), record)?;
         let _disk = self.disk.lock().unwrap();
         if !active() {
             return Err(io::Error::other("Cancelled"));
         }
         let target = self.entry(&track.id);
-        if let (Some(id), Some(bytes)) = (track.cover.as_deref(), cover)
-            && !bytes.is_empty()
-            && bytes.len() as u64 <= COVER_LIMIT
-        {
+        let art = track
+            .cover
+            .as_deref()
+            .zip(cover)
+            .filter(|(_, bytes)| !bytes.is_empty() && bytes.len() as u64 <= COVER_LIMIT);
+        if !importing && let Some((id, bytes)) = art {
             let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
             file.write_all(bytes)?;
             file.persist(self.cover(id))?;
@@ -259,7 +402,7 @@ impl Downloads {
             // A picked folder can contain unrelated files. Recover an orphaned
             // metadata file, but never recursively delete an unknown directory.
             if let Ok(meta) = target.symlink_metadata() {
-                if !meta.is_dir() {
+                if importing || !meta.is_dir() {
                     return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                 }
                 let json = target.join("track.json");
@@ -270,7 +413,7 @@ impl Downloads {
                 }
                 fs::remove_dir(&target)?;
             }
-            fs::rename(stage.path(), &target)?;
+            fs::rename(stage, &target)?;
         }
         if let Some(index) = self.index.lock().unwrap().as_mut() {
             index.insert(
@@ -278,7 +421,18 @@ impl Downloads {
                 saved.as_ref().unwrap_or(record).entry(&target),
             );
         }
-        Ok(())
+        // Embedded artwork is optional. Cache it after a successful import
+        // without replacing an existing shared album cover.
+        if importing
+            && saved.is_none()
+            && let Some((id, bytes)) = art
+            && !self.cover(id).exists()
+            && let Ok(mut file) = tempfile::NamedTempFile::new_in(&self.dir)
+            && file.write_all(bytes).is_ok()
+        {
+            let _ = file.persist_noclobber(self.cover(id));
+        }
+        Ok(saved.is_none())
     }
 
     fn remove(&self, id: &str, automatic: bool) -> Result<bool, String> {
@@ -438,6 +592,10 @@ impl Library {
     }
 
     pub fn room_for_download(&self, cache: bool) -> bool {
+        self.download_budget(cache) > 0
+    }
+
+    fn download_budget(&self, cache: bool) -> u64 {
         let dir = if cache {
             &self.prefetch.dir
         } else {
@@ -447,9 +605,117 @@ impl Library {
         if let Some(folder) = dir.ancestors().find(|p| p.exists())
             && let Ok(info) = rustix::fs::statvfs(folder)
         {
-            return info.f_bavail.saturating_mul(info.f_frsize) > 128 * 1024 * 1024;
+            return info
+                .f_bavail
+                .saturating_mul(info.f_frsize)
+                .saturating_sub(128 * 1024 * 1024);
         }
-        true
+        u64::MAX
+    }
+
+    /// Copy an unseekable document once, then inspect and publish it on the
+    /// destination volume. The display path never participates in disk access.
+    pub fn import_download(
+        &self,
+        mut file: File,
+        size: Option<u64>,
+        path: &Path,
+        mut hint: Track,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Track>, String> {
+        let active = || !cancel.load(Ordering::Relaxed);
+        let saved = |id: &str| self.stores().any(|store| store.lookup(id).is_some());
+        if !active() {
+            return Err("Cancelled".into());
+        }
+        if !hint.id.is_empty() && saved(&hint.id) {
+            return Ok(None);
+        }
+        let budget = self.download_budget(false);
+        if budget == 0 || size.is_some_and(|n| n > budget) {
+            return Err("Storage full".into());
+        }
+        fs::create_dir_all(&self.downloads.dir).map_err(error)?;
+        let stage = tempfile::tempdir_in(&self.downloads.dir).map_err(error)?;
+        let payload = stage.path().join("import");
+        let mut output = File::create(&payload).map_err(error)?;
+        let mut hash = hint.id.is_empty().then(Sha256::new);
+        let mut written = 0u64;
+        let mut buffer = vec![0; 128 * 1024];
+        loop {
+            if !active() {
+                return Err("Cancelled".into());
+            }
+            let n = match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(error(e)),
+            };
+            written += n as u64;
+            if written > budget {
+                return Err("Storage full".into());
+            }
+            if size.is_some_and(|expected| written > expected) {
+                return Err("Incomplete download".into());
+            }
+            output.write_all(&buffer[..n]).map_err(error)?;
+            if let Some(hash) = hash.as_mut() {
+                hash.update(&buffer[..n]);
+            }
+        }
+        if written == 0 || size.is_some_and(|expected| written != expected) {
+            return Err("Incomplete download".into());
+        }
+        if let Some(hash) = hash {
+            hint.id = format!("rustio-import:{:x}", hash.finalize());
+            if saved(&hint.id) {
+                return Ok(None);
+            }
+        }
+        if !active() {
+            return Err("Cancelled".into());
+        }
+        // A corrupt third-party tag must not terminate the transfer worker
+        // and leave all later files in the batch unprocessed.
+        let (format, tagged) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            imported_format(&payload, path, &mut hint)
+        }))
+        .map_err(|_| "Invalid audio")??;
+        if hint.suffix.is_empty() {
+            hint.suffix.clone_from(&format);
+        }
+        // Private paths use offline/<account>/<id>.ext. Neither the account
+        // identifier nor the timestamp of an export is an album name.
+        let parent = path.parent();
+        let path = if parent
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|p| p == "offline")
+            || parent
+                .and_then(Path::file_name)
+                .and_then(|p| p.to_str())
+                .is_some_and(|p| p.starts_with("Wavio-Export-"))
+        {
+            Path::new(path.file_name().unwrap_or_default())
+        } else {
+            path
+        };
+        let record = Record {
+            track: scan::metadata_with_hint(path, hint, tagged.as_ref()),
+            format,
+            owner: Owner::User,
+            cache_profile: None,
+        };
+        output.sync_all().map_err(error)?;
+        drop(output);
+        fs::rename(&payload, stage.path().join(record.filename())).map_err(error)?;
+        let cover = tagged.as_ref().and_then(scan::embedded_artwork);
+        let added = self
+            .downloads
+            .publish(stage.path(), &record, cover, active, true)
+            .map_err(error)?;
+        Ok(added.then_some(record.track))
     }
 
     pub fn download(
@@ -634,6 +900,251 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ICON: &[u8] = include_bytes!("../../../mobile/assets/images/favicon.png");
+
+    // FLAC metadata blocks only. No samples, playback or external media.
+    fn flac_metadata(tagged: bool) -> Vec<u8> {
+        let mut bytes = b"fLaC\0\0\0\x22".to_vec();
+        let mut info = [0; 34];
+        info[..4].copy_from_slice(&[0x10, 0, 0x10, 0]);
+        let fields = (44100u64 << 44) | (1 << 41) | (15 << 36) | 88200;
+        info[10..18].copy_from_slice(&fields.to_be_bytes());
+        bytes.extend(info);
+        if !tagged {
+            bytes[4] = 0x80;
+            return bytes;
+        }
+        let comments = b"\0\0\0\0\x01\0\0\0\x0c\0\0\0TITLE=Tagged";
+        bytes.extend((0x04000000 | comments.len() as u32).to_be_bytes());
+        bytes.extend(comments);
+        bytes.extend((0x86000000 | (41 + ICON.len() as u32)).to_be_bytes());
+        bytes.extend(b"\0\0\0\x03\0\0\0\x09image/png");
+        bytes.extend([0; 20]);
+        bytes.extend((ICON.len() as u32).to_be_bytes());
+        bytes.extend(ICON);
+        bytes
+    }
+
+    fn document(contents: &[u8]) -> File {
+        use std::io::Seek;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(contents).unwrap();
+        file.rewind().unwrap();
+        file
+    }
+
+    #[test]
+    fn m4a_opus_and_wma_without_text_tags_use_the_display_name() {
+        fn atom(name: &[u8; 4], bytes: &[u8]) -> Vec<u8> {
+            let mut out = ((bytes.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend(name);
+            out.extend(bytes);
+            out
+        }
+        // Only container descriptions, without any encoded audio samples.
+        let mut header = [0; 24];
+        header[12..16].copy_from_slice(&48000u32.to_be_bytes());
+        header[16..20].copy_from_slice(&96000u32.to_be_bytes());
+        let mut media = atom(b"mdhd", &header);
+        media.extend(atom(b"hdlr", b"\0\0\0\0\0\0\0\0soun"));
+        let mut m4a = atom(b"ftyp", b"M4A \0\0\0\0M4A ");
+        m4a.extend(atom(b"moov", &atom(b"trak", &atom(b"mdia", &media))));
+        let mut opus = Vec::new();
+        for (page, packet) in [
+            b"OpusHead\x01\x02\0\0\x80\xbb\0\0\0\0\0".as_slice(),
+            b"OpusTags\0\0\0\0\0\0\0\0",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut head = [0; 28];
+            head[..4].copy_from_slice(b"OggS");
+            head[5] = if page == 0 { 2 } else { 4 };
+            head[18] = page as u8;
+            head[26] = 1;
+            head[27] = packet.len() as u8;
+            opus.extend(head);
+            opus.extend(packet);
+        }
+        let mut asf = [0u8; 176];
+        asf[..16].copy_from_slice(&0x3026b275_8e66_cf11_a6d9_00aa0062ce6cu128.to_be_bytes());
+        asf[16] = 126;
+        asf[24] = 1;
+        asf[30..46].copy_from_slice(&0x9107dcb7_b7a9_cf11_8ee6_00c00c205365u128.to_be_bytes());
+        asf[46] = 96;
+        asf[54..70].copy_from_slice(&0x409e69f8_4d5b_cf11_a8fd_00805f5c442bu128.to_be_bytes());
+        asf[94] = 18;
+        asf[110] = 2;
+        asf[112..116].copy_from_slice(&48000u32.to_le_bytes());
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::new(root.path(), "a");
+        for (extension, bytes) in [("m4a", m4a), ("opus", opus), ("wma", asf.to_vec())] {
+            let path = PathBuf::from(format!("Artist - Name.{extension}"));
+            let track = library
+                .import_download(
+                    document(&bytes),
+                    None,
+                    &path,
+                    Track::default(),
+                    &AtomicBool::new(false),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(track.suffix, extension);
+            assert_eq!(track.title, "Name");
+            assert_eq!(track.artist, "Artist");
+        }
+    }
+
+    #[test]
+    fn import_preserves_server_identity_and_embedded_art_without_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::new(root.path(), "account");
+        assert!(library.downloads().unwrap().is_empty());
+        let cancel = AtomicBool::new(false);
+        let bytes = flac_metadata(true);
+        let hint = Track {
+            id: "server/../1".into(),
+            artist: "Server artist".into(),
+            album_id: "server album".into(),
+            cover: Some("art-key".into()),
+            ..Default::default()
+        };
+        let path = Path::new("Artist - Album - 05 - File.mp3");
+        let imported = library
+            .import_download(
+                document(&bytes),
+                Some(bytes.len() as u64),
+                path,
+                hint.clone(),
+                &cancel,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(imported.id, hint.id);
+        assert_eq!(imported.title, "Tagged");
+        assert_eq!(imported.artist, hint.artist);
+        assert_eq!(imported.album, "Album");
+        assert_eq!(imported.album_id, hint.album_id);
+        assert_eq!(imported.track, 5);
+        assert_eq!(imported.sample_rate, 44100);
+        assert_eq!(imported.duration, 2);
+        assert_eq!(imported.suffix, "flac");
+        assert_eq!(library.cover("art-key").unwrap(), ICON);
+        assert!(
+            library
+                .stream(&imported)
+                .unwrap()
+                .url
+                .ends_with("/audio.flac")
+        );
+        assert_eq!(
+            library.import_download(
+                document(&flac_metadata(false)),
+                None,
+                path,
+                hint.clone(),
+                &cancel
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            fs::read(library.downloads.path(&hint.id).unwrap()).unwrap(),
+            bytes
+        );
+        let restored = Library::new(root.path(), "account");
+        assert_eq!(restored.downloads().unwrap(), vec![imported]);
+        assert_eq!(restored.owners().unwrap(), vec![(hint.id, Owner::User)]);
+        assert!(
+            Library::new(root.path(), "other")
+                .downloads()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn imports_unseekable_documents_and_deduplicates_by_content_across_folders() {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut library = Library::new(root.path(), "a");
+        let cancel = AtomicBool::new(false);
+        let bytes = flac_metadata(false);
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(&bytes).unwrap();
+        drop(writer);
+        let imported = library
+            .import_download(
+                File::from(OwnedFd::from(reader)),
+                None,
+                Path::new("Band/Album/03. Song.flac"),
+                Track::default(),
+                &cancel,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            imported.id,
+            format!("rustio-import:{:x}", Sha256::digest(&bytes))
+        );
+        assert_eq!(imported.title, "Song");
+        assert_eq!(imported.artist, "Band");
+        assert_eq!(imported.track, 3);
+        library.configure_folders(
+            root.path(),
+            &Settings {
+                location: Some(other.path().into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            library.import_download(
+                document(&bytes),
+                None,
+                Path::new("renamed.flac"),
+                Track::default(),
+                &cancel
+            ),
+            Ok(None)
+        );
+        assert_eq!(library.downloads().unwrap(), vec![imported]);
+        assert_eq!(fs::read_dir(&library.downloads.dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn invalid_incomplete_or_cancelled_import_never_publishes_files() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::new(root.path(), "account");
+        let cancel = AtomicBool::new(false);
+        let import = |bytes: &[u8], size| {
+            library.import_download(
+                document(bytes),
+                size,
+                Path::new("test.mp3"),
+                Track::default(),
+                &cancel,
+            )
+        };
+        for invalid in [
+            b"".as_slice(),
+            b"<html>auth error</html>",
+            b"plain text",
+            b"fLaC",
+        ] {
+            assert!(import(invalid, None).is_err());
+        }
+        let bytes = flac_metadata(true);
+        assert!(import(&bytes, Some(bytes.len() as u64 + 1)).is_err());
+        assert!(import(&bytes, Some(1)).is_err());
+        #[cfg(unix)]
+        assert_eq!(import(&bytes, Some(u64::MAX)), Err("Storage full".into()));
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(import(&bytes, None), Err("Cancelled".into()));
+        assert_eq!(fs::read_dir(&library.downloads.dir).unwrap().count(), 0);
+    }
 
     fn track(id: &str) -> Track {
         Track {

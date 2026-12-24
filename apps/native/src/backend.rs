@@ -103,6 +103,10 @@ pub struct Track {
 }
 
 impl Track {
+    pub fn imported(&self) -> bool {
+        self.id.starts_with("rustio-import:")
+    }
+
     pub fn spoken(&self) -> bool {
         self.podcast || self.audiobook
     }
