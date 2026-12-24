@@ -9,6 +9,13 @@ import release
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_explicit_release_commit(self):
+        self.assertEqual(release.branch_tag("Release Rustio v1.6.1"), "v1.6.1")
+        for title in ("Fix Rustio v1.6.1", "Release Rustio v1.6.1 test", "Release Rustio v1.06.1",
+                      "Release Rustio v1.6.1-rc", "Release Rustio v1.6.1\nfoo=bar"):
+            with self.assertRaises(ValueError):
+                release.branch_tag(title)
+
     def test_android_code(self):
         self.assertEqual(release.version_code("v1.6.1"), 1_006_001)
         self.assertEqual(release.version_code("2099.999.999"), 2_099_999_999)

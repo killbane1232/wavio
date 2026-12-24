@@ -15,7 +15,13 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
     outputs:
+      tag:
+        value: ${{ jobs.metadata.outputs.tag }}
       version:
         value: ${{ jobs.metadata.outputs.version }}
       code:
@@ -34,8 +40,13 @@ env:
 
 jobs:
   metadata:
+    # A release commit already builds these artifacts via the calling workflow.
+    if: >-
+      inputs.release || github.event_name != 'push' || github.ref != 'refs/heads/rustio' ||
+      !startsWith(github.event.head_commit.message, 'Release Rustio v')
     runs-on: ubuntu-24.04
     outputs:
+      tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       code: ${{ steps.version.outputs.code }}
     steps:
@@ -43,15 +54,18 @@ jobs:
         with:
           persist-credentials: false
       - id: version
+        env:
+          RUSTIO_RELEASE_BUILD: ${{ inputs.release }}
         run: python3 apps/native/scripts/release.py version >> "$GITHUB_OUTPUT"
       - name: Test release scripts
         run: |
           for script in apps/native/scripts/*.sh; do bash -n "$script"; done
           python3 -B -m unittest discover -s apps/native/scripts
 
-  macos:
+  native-checks:
     needs: metadata
-    runs-on: macos-15
+    # APK-only releases should not wait in the Apple Silicon runner queue.
+    runs-on: ${{ inputs.release && vars.RUSTIO_RELEASE_MACOS != 'true' && 'ubuntu-24.04' || 'macos-15' }}
     timeout-minutes: 45
     env:
       RUSTIO_VERSION: ${{ needs.metadata.outputs.version }}
@@ -59,32 +73,36 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Set up stable Rust on Apple silicon
+      - name: Set up stable Rust
         run: |
-          test "$(uname -m)" = arm64
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
       - name: Check formatting, lint and run native tests
         working-directory: apps/native
         run: |
           cargo fmt --all -- --check
-          cargo clippy --locked --all-targets -- -D warnings
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            test "$(uname -m)" = arm64
+            cargo clippy --locked --all-targets -- -D warnings
+          else
+            cargo clippy --locked --all-targets
+          fi
           cargo test --locked
       - name: Compile Rustio
-        if: github.ref_type != 'tag' || vars.RUSTIO_RELEASE_MACOS == 'true'
+        if: ${{ !inputs.release || vars.RUSTIO_RELEASE_MACOS == 'true' }}
         working-directory: apps/native
         run: cargo build --locked --release --bin rustio
       - name: Package preview
-        if: github.ref_type != 'tag'
+        if: ${{ !inputs.release }}
         run: apps/native/scripts/package-macos.sh "$RUSTIO_VERSION" apps/native/target/release/rustio dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.ref_type != 'tag'
+        if: ${{ !inputs.release }}
         with:
           name: Rustio-macos-arm64
           path: dist/Rustio-*-macos-arm64.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.ref_type == 'tag' && vars.RUSTIO_RELEASE_MACOS == 'true'
+        if: inputs.release && vars.RUSTIO_RELEASE_MACOS == 'true'
         with:
           name: rustio-macos-bin
           path: apps/native/target/release/rustio
@@ -122,7 +140,7 @@ jobs:
           cargo install cargo-ndk --version 4.1.2 --locked
       - name: Build universal APK
         env:
-          VARIANT: ${{ github.ref_type == 'tag' && 'Release' || 'Debug' }}
+          VARIANT: ${{ inputs.release && 'Release' || 'Debug' }}
         run: |
           gradle --no-daemon -p apps/native/android -PrustioAbis=arm64-v8a,x86_64 ":app:assemble$VARIANT"
           apk=(apps/native/android/app/build/outputs/apk/*/*.apk)
@@ -131,13 +149,13 @@ jobs:
             unzip -t "${apk[0]}" "lib/$abi/librustio.so" "lib/$abi/libwavioalac.so"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.ref_type != 'tag'
+        if: ${{ !inputs.release }}
         with:
           name: Rustio-android-dev
           path: apps/native/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.ref_type == 'tag'
+        if: inputs.release
         with:
           name: rustio-android-unsigned
           path: apps/native/android/app/build/outputs/apk/release/app-release-unsigned.apk

@@ -2,6 +2,7 @@ name: Rustio release
 
 on:
   push:
+    branches: [rustio]
     tags: ['v*.*.*', '[0-9]*.*.*']
 
 permissions:
@@ -13,13 +14,18 @@ defaults:
 
 # Prevent two versions from updating GitHub's Latest pointer concurrently.
 concurrency:
-  group: rustio-release
+  group: rustio-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    if: github.event.created && !github.event.deleted
+    if: >-
+      !github.event.deleted &&
+      ((github.ref_type == 'tag' && github.event.created) ||
+       (github.ref == 'refs/heads/rustio' && startsWith(github.event.head_commit.message, 'Release Rustio v')))
     uses: ./.github/workflows/rustio-build.yml
+    with:
+      release: true
 
   android:
     needs: build
@@ -96,7 +102,9 @@ jobs:
     permissions:
       contents: write
     timeout-minutes: 15
+    concurrency: rustio-publish
     env:
+      RUSTIO_TAG: ${{ needs.build.outputs.tag }}
       RUSTIO_VERSION: ${{ needs.build.outputs.version }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -115,7 +123,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$GITHUB_REF_NAME" --jq .sha)" = "$(git rev-parse HEAD)"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/${GITHUB_REF#refs/}" --jq .sha)" = "$(git rev-parse HEAD)"
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
             python3 apps/native/scripts/release.py check-order
@@ -129,8 +137,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --draft --generate-notes --title "Rustio $RUSTIO_VERSION"
-          id=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          # A branch release creates its immutable tag only after signing succeeds.
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            existing=$(git ls-remote --refs --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$RUSTIO_TAG")
+            if [[ -z "$existing" ]]; then
+              gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$RUSTIO_TAG" -f sha="$GITHUB_SHA" --silent
+            fi
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$RUSTIO_TAG" --jq .sha)" = "$(git rev-parse HEAD)"
+          notes=(--generate-notes)
+          file="apps/native/releases/$RUSTIO_VERSION.md"
+          if [[ -f "$file" ]]; then notes=(--notes-file "$file"); fi
+          gh release create "$RUSTIO_TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft "${notes[@]}" --title "Rustio $RUSTIO_VERSION"
+          id=$(gh release view "$RUSTIO_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
           gh api "repos/$GITHUB_REPOSITORY/releases/$id" | python3 apps/native/scripts/release.py verify-upload
-          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release edit "$RUSTIO_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

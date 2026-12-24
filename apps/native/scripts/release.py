@@ -26,12 +26,27 @@ def version_code(tag):
     return code
 
 
+def branch_tag(subject):
+    match = re.fullmatch(r"Release Rustio (v[0-9]+\.[0-9]+\.[0-9]+)", subject)
+    if not match:
+        raise ValueError("Expected the exact subject 'Release Rustio vX.Y.Z'")
+    tag = match.group(1)
+    version_code(tag)
+    return tag
+
+
 def build_version():
     if os.environ.get("GITHUB_REF_TYPE") == "tag":
         tag = os.environ["GITHUB_REF_NAME"]
+    elif os.environ.get("RUSTIO_RELEASE_BUILD") == "true":
+        if os.environ["GITHUB_REF"] != "refs/heads/rustio":
+            raise ValueError("Only the rustio branch can request a release")
+        subject = subprocess.check_output(["git", "log", "-1", "--format=%s"], text=True)
+        tag = branch_tag(subject.rstrip("\n"))
     else:
         tag = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
     code = version_code(tag)
+    print(f"tag={tag}")
     print(f"version={tag.removeprefix('v')}")
     print(f"code={code}")
 
@@ -99,7 +114,7 @@ def main(action):
     if action == "version":
         build_version()
         return
-    tag = os.environ["GITHUB_REF_NAME"]
+    tag = os.environ.get("RUSTIO_TAG") or os.environ["GITHUB_REF_NAME"]
     version_code(tag)
     if action == "check-order":
         check_order(tag, sys.stdin.read().splitlines())
