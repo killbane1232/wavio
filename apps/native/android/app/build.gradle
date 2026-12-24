@@ -74,7 +74,7 @@ android {
         workingDir nativeRoot
         environment "RUSTIO_VERSION", rustioVersion
         def targets = abis.collectMany { ["-t", it] }
-        commandLine(["cargo", "ndk", "-p", "26"] + targets +
+        commandLine(["cargo", "ndk", "--platform", "26"] + targets +
             ["-o", output.absolutePath, "build", "--locked", "--lib"] +
             (variant == "release" ? ["--release"] : []))
     }
