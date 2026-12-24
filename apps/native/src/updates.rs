@@ -1,14 +1,20 @@
 //! Release lookup uses a separate public client. Library credentials, server
 //! headers and media redirects never participate in a GitHub request.
+mod download;
+
 use crate::{
     app::{Rustio, Sheet},
-    release::{self, Manifest, REPOSITORY, VERSION},
+    release::{self, Asset, Manifest, REPOSITORY, VERSION},
     worker::Group,
 };
 use reqwest::{blocking::Client, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
@@ -36,7 +42,31 @@ impl Preferences {
 pub struct State {
     pub checking: bool,
     pub result: Option<Result<Option<Available>, Problem>>,
+    pub install: Install,
     announce: bool,
+}
+
+#[derive(Default)]
+pub enum Install {
+    #[default]
+    Idle,
+    Downloading(Arc<AtomicU8>),
+    Installing,
+    Failed(InstallError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallError {
+    Download,
+    Unverified,
+    Permission,
+    Installer,
+}
+
+impl Install {
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Downloading(_) | Self::Installing)
+    }
 }
 
 impl State {
@@ -57,7 +87,7 @@ pub struct Available {
     pub version: String,
     pub tag: String,
     pub notes: String,
-    pub file: Option<String>,
+    pub file: Option<Asset>,
 }
 
 impl Available {
@@ -66,7 +96,7 @@ impl Available {
     }
 
     pub fn download_url(&self) -> Option<String> {
-        Some(asset_url(&self.tag, self.file.as_deref()?))
+        Some(asset_url(&self.tag, &self.file.as_ref()?.name))
     }
 }
 
@@ -130,12 +160,13 @@ fn get(client: &Client, url: &str, limit: u64) -> Result<Vec<u8>, Problem> {
     Ok(bytes)
 }
 
-fn check() -> Result<Option<Available>, Problem> {
-    let client = Client::builder()
+fn github_client(timeout: Duration) -> Result<Client, Problem> {
+    Client::builder()
         .user_agent(format!("Rustio/{VERSION}"))
         .https_only(true)
         .referer(false)
-        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(timeout)
         .redirect(Policy::custom(|attempt| {
             if attempt.previous().len() < 5 && allowed(attempt.url()) {
                 attempt.follow()
@@ -144,18 +175,26 @@ fn check() -> Result<Option<Available>, Problem> {
             }
         }))
         .build()
-        .map_err(|_| Problem::Unreachable)?;
-    let url = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
-    let metadata = get(&client, &url, METADATA_LIMIT)?;
-    let latest = serde_json::from_slice(&metadata).map_err(|_| Problem::Unverified)?;
-    let suffix = if cfg!(target_os = "android") {
-        Some("android.apk")
+        .map_err(|_| Problem::Unreachable)
+}
+
+fn platform_suffix() -> Option<&'static str> {
+    if cfg!(target_os = "android") {
+        // Only the release application ID can be upgraded with a signed APK.
+        crate::platform::update_directory().map(|_| "android.apk")
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Some("macos-arm64.zip")
     } else {
         None
-    };
-    evaluate(latest, VERSION, suffix, |tag| {
+    }
+}
+
+fn check_for(installed: &str, suffix: Option<&str>) -> Result<Option<Available>, Problem> {
+    let client = github_client(Duration::from_secs(15))?;
+    let url = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
+    let metadata = get(&client, &url, METADATA_LIMIT)?;
+    let latest = serde_json::from_slice(&metadata).map_err(|_| Problem::Unverified)?;
+    evaluate(latest, installed, suffix, |tag| {
         let read = |asset, limit| {
             get(&client, &asset_url(tag, asset), limit).map_err(|e| {
                 if e == Problem::Missing {
@@ -193,10 +232,10 @@ fn evaluate(
     if manifest.version != version || manifest.tag != *tag || manifest.repository != REPOSITORY {
         return Err(Problem::Unverified);
     }
-    let file = suffix.map(|s| format!("Rustio-{version}-{s}"));
-    if let Some(name) = &file {
-        let mut signed = manifest.assets.iter().filter(|a| a.name == *name);
-        let mut published = latest.assets.iter().filter(|a| a.name == *name);
+    let file = if let Some(s) = suffix {
+        let name = format!("Rustio-{version}-{s}");
+        let mut signed = manifest.assets.into_iter().filter(|a| a.name == name);
+        let mut published = latest.assets.iter().filter(|a| a.name == name);
         let Some(expected) = signed.next() else {
             // An Android-only release has no macOS update. A macOS file
             // listed by GitHub without a matching signature is still invalid.
@@ -215,7 +254,10 @@ fn evaluate(
         {
             return Err(Problem::Unverified);
         }
-    }
+        Some(expected)
+    } else {
+        None
+    };
     // Render notes as bounded plain text. A URL in the body is never actionable.
     let notes = latest
         .body
@@ -245,9 +287,74 @@ fn now() -> u64 {
 }
 
 impl Rustio {
+    pub fn download_update(&mut self) {
+        if self.updates.checking || self.updates.install.busy() {
+            return;
+        }
+        let Some(release) = self.updates.available() else {
+            return;
+        };
+        let Some(asset) = release.file.clone() else {
+            return;
+        };
+        let Some(code) = release::version_code(&release.version) else {
+            return;
+        };
+        if asset.name != format!("Rustio-{}-android.apk", release.version) {
+            return;
+        }
+        let Some(dir) = crate::platform::update_directory() else {
+            self.updates.install = Install::Failed(InstallError::Installer);
+            return;
+        };
+        let url = asset_url(&release.tag, &asset.name);
+        let progress = Arc::new(AtomicU8::new(0));
+        let token = Arc::downgrade(&progress);
+        let worker = token.clone();
+        self.updates.install = Install::Downloading(progress);
+        self.jobs.run(
+            Group::Transfers,
+            move || {
+                download::apk(&dir, code, &asset, &url, |percent| {
+                    let progress = worker.upgrade().ok_or(InstallError::Download)?;
+                    progress.store(percent, Ordering::Relaxed);
+                    Ok(())
+                })
+            },
+            move |app, result| {
+                if token.upgrade().is_none() {
+                    return;
+                }
+                app.updates.install = if !matches!(app.nav.sheet, Some(Sheet::UpdateAvailable)) {
+                    Install::Idle
+                } else {
+                    match result {
+                        Err(error) => Install::Failed(error),
+                        Ok(()) if crate::platform::install_update(code) => Install::Installing,
+                        Ok(()) => Install::Failed(InstallError::Installer),
+                    }
+                };
+            },
+        );
+    }
+
     pub fn update_tick(&mut self) {
         if self.catalog.is_none() {
             return;
+        }
+        match self.updates.install {
+            Install::Downloading(_) if !matches!(self.nav.sheet, Some(Sheet::UpdateAvailable)) => {
+                self.updates.install = Install::Idle;
+            }
+            Install::Installing => {
+                self.updates.install = match crate::platform::poll_update_install() {
+                    0 => Install::Installing,
+                    1 => Install::Idle,
+                    -2 => Install::Failed(InstallError::Permission),
+                    _ => Install::Failed(InstallError::Installer),
+                };
+            }
+            _ => {}
         }
         if self.updates.announce
             && self.nav.sheet.is_none()
@@ -263,23 +370,29 @@ impl Rustio {
     }
 
     pub fn check_updates(&mut self, manual: bool) {
-        if self.updates.checking {
+        if self.updates.checking || self.updates.install.busy() {
             return;
         }
+        self.updates.install = Install::Idle;
         self.updates.checking = true;
-        self.jobs.run(Group::Browse, check, move |app, result| {
-            app.updates.checking = false;
-            app.prefs.updates.next_check = now()
-                + if result.is_err() {
-                    RETRY_DELAY
-                } else {
-                    ONE_DAY
-                };
-            app.updates.announce =
-                matches!(result, Ok(Some(_))) && (manual || app.prefs.updates.automatic);
-            app.updates.result = Some(result);
-            app.save_prefs();
-        });
+        let suffix = platform_suffix();
+        self.jobs.run(
+            Group::Browse,
+            move || check_for(VERSION, suffix),
+            move |app, result| {
+                app.updates.checking = false;
+                app.prefs.updates.next_check = now()
+                    + if result.is_err() {
+                        RETRY_DELAY
+                    } else {
+                        ONE_DAY
+                    };
+                app.updates.announce =
+                    matches!(result, Ok(Some(_))) && (manual || app.prefs.updates.automatic);
+                app.updates.result = Some(result);
+                app.save_prefs();
+            },
+        );
     }
 }
 
@@ -291,6 +404,26 @@ mod tests {
 
     const ANDROID: &str = "android.apk";
     const MAC: &str = "macos-arm64.zip";
+
+    #[test]
+    #[ignore = "downloads the latest public Android release into a temporary directory"]
+    fn download_published_apk() {
+        let release = check_for("0.0.1", Some(ANDROID)).unwrap().unwrap();
+        let asset = release.file.as_ref().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let code = release::version_code(&release.version).unwrap();
+        download::apk(
+            dir.path(),
+            code,
+            asset,
+            &release.download_url().unwrap(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let path = dir.path().join(format!("update-{code}.apk"));
+        assert_eq!(path.metadata().unwrap().len(), asset.size);
+        eprintln!("Verified {} ({} bytes)", asset.name, asset.size);
+    }
 
     fn metadata(tag: &str) -> GitHubRelease {
         let assets = [ANDROID, MAC].map(|suffix| {
@@ -366,6 +499,9 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(release.notes, "News\nnotes");
+            let file = release.file.as_ref().unwrap();
+            assert_eq!(file.size, 20);
+            assert_eq!(file.sha256, "a".repeat(64));
             assert_eq!(
                 release.details_url(),
                 format!("https://github.com/{REPOSITORY}/releases/tag/{tag}")
@@ -490,8 +626,16 @@ mod tests {
         app.nav.sheet = None;
         app.update_tick();
         assert!(matches!(app.nav.sheet, Some(Sheet::UpdateAvailable)));
+        let progress = Arc::new(AtomicU8::new(25));
+        let worker = Arc::downgrade(&progress);
+        app.updates.install = Install::Downloading(progress);
+        app.check_updates(true);
+        assert!(!app.updates.checking);
+        assert!(worker.upgrade().is_some());
         app.nav.sheet = None;
         app.update_tick();
+        assert!(worker.upgrade().is_none());
+        assert!(!app.updates.install.busy());
         assert!(app.nav.sheet.is_none());
     }
 }

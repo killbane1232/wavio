@@ -18,7 +18,7 @@ impl Network {
     }
 }
 
-/// Only open the release and artifact links constructed by the updater.
+/// The browser handles release notes and macOS archives only.
 fn is_release_url(url: &str) -> bool {
     let prefix = format!(
         "https://github.com/{}/releases/",
@@ -35,7 +35,9 @@ fn is_release_url(url: &str) -> bool {
     let mut parts = path.split('/');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some("tag"), Some(tag), None, None) => component(tag),
-        (Some("download"), Some(tag), Some(file), None) => component(tag) && component(file),
+        (Some("download"), Some(tag), Some(file), None) => {
+            component(tag) && component(file) && file.ends_with("-macos-arm64.zip")
+        }
         _ => false,
     }
 }
@@ -111,6 +113,27 @@ mod droid {
         })
         .unwrap_or_default();
         paths.lines().map(PathBuf::from).collect()
+    }
+    pub fn update_directory() -> Option<PathBuf> {
+        let path = call(|env, act| {
+            let value = env
+                .call_method(act, "updateDirectory", "()Ljava/lang/String;", &[])?
+                .l()?;
+            Ok(String::from(env.get_string(&JString::from(value))?))
+        })
+        .ok()?;
+        let path = PathBuf::from(path);
+        path.is_absolute().then_some(path)
+    }
+    pub fn install_update(code: u32) -> bool {
+        call(|env, act| {
+            env.call_method(act, "installUpdate", "(I)Z", &[JValue::Int(code as i32)])?
+                .z()
+        })
+        .unwrap_or(false)
+    }
+    pub fn poll_update_install() -> i32 {
+        call(|env, act| env.call_method(act, "pollUpdateInstall", "()I", &[])?.i()).unwrap_or(-1)
     }
     pub fn awake(on: bool) {
         let _ = call(|env, act| {
@@ -270,12 +293,25 @@ pub fn internet_available() -> bool {
     network().online()
 }
 
+#[cfg(not(target_os = "android"))]
+pub fn update_directory() -> Option<std::path::PathBuf> {
+    None
+}
+#[cfg(not(target_os = "android"))]
+pub fn install_update(_: u32) -> bool {
+    false
+}
+#[cfg(not(target_os = "android"))]
+pub fn poll_update_install() -> i32 {
+    -1
+}
+
 #[test]
 fn release_links_are_scoped_to_the_configured_github_repository() {
     let base = format!("https://github.com/{}/releases", crate::release::REPOSITORY);
     assert!(is_release_url(&format!("{base}/tag/v1.2.3")));
     assert!(is_release_url(&format!(
-        "{base}/download/v1.2.3/Rustio-1.2.3-android.apk"
+        "{base}/download/v1.2.3/Rustio-1.2.3-macos-arm64.zip"
     )));
     assert!(!is_release_url(
         "https://github.com/other/project/releases/tag/v1.2.3"
@@ -285,6 +321,7 @@ fn release_links_are_scoped_to_the_configured_github_repository() {
         "tag/%2e%2e",
         "tag/v1#foo",
         "download/v1/",
+        "download/v1.2.3/Rustio-1.2.3-android.apk",
         "download/v1/../../a",
     ] {
         assert!(!is_release_url(&format!("{base}/{path}")));

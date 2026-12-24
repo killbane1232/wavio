@@ -6,7 +6,9 @@ Rustio is a native Rust music player for Android with a macOS preview. It shares
 
 Download `Rustio-<version>-android.apk` and, when included, `Rustio-<version>-macos-arm64.zip` from [GitHub Releases](https://github.com/killbane1232/wavio/releases). The Android app and the macOS preview display the installed version and release repository under **Settings → Updates**. Tagged builds use the release version. Local builds default to the version in [Cargo.toml](Cargo.toml).
 
-Select **Check for updates** to check the latest stable release. Optional automatic checks run while Rustio is open, once a day after a successful check or after an hour if a request fails. Rustio verifies the release manifest signature and compares the published file size and SHA-256 digest with the manifest. The download opens in the browser. Complete installation on your device.
+Select **Check for updates** to check the latest stable release. Optional automatic checks run while Rustio is open, once a day after a successful check or after an hour if a request fails. Rustio verifies the release manifest signature and compares the published file size and SHA-256 digest with the manifest.
+
+Starting with Rustio 1.6.4 on Android, select **Update** to download the APK in the app. Rustio checks the downloaded bytes against the signed manifest and opens the Android installer. If prompted, allow installs from Rustio, return to the app and confirm the update. Rustio deletes its cached APK after installation. Versions up to 1.6.3 still download through the browser. The macOS preview opens the ZIP in the browser.
 
 ## Run on macOS
 
@@ -98,4 +100,4 @@ Host tests use synthetic metadata, isolated temporary directories and recorded r
 4. Disconnect the server, browse downloads, reconnect, then switch accounts and verify the queue, favorites, downloads and credentials stay separate.
 5. With a disposable account, check Wi-Fi and cellular changes, transcoded seeks, queue sync policies, ReplayGain and equalizer availability. Verify notification and mini-player actions with music, spoken content and radio.
 6. In a small test library, exercise rule overlap, manual saves, cache eviction and reconnect. Verify that changing the destination leaves existing downloads available.
-7. Starting from a previous signed Rustio release, check for updates, inspect the release notes and open the download. Install the newer version and confirm that the account, queue and downloads remain available.
+7. Starting from a signed Android release (1.6.4 or newer), check for updates and select **Update**. Check progress and cancellation, deny and then grant permission, cancel the installer and retry. Confirm that the installer reopens without another download. Install the update and verify that the account, queue and downloads remain available and the cached APK is removed.

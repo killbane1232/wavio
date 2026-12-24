@@ -33,7 +33,7 @@ pub fn version_code(version: &str) -> Option<u32> {
     (parts.next().is_none() && code > 0).then_some(code)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Asset {
     pub name: String,

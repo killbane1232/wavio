@@ -51,6 +51,7 @@ class RustioActivity : NativeActivity() {
     @Volatile private var service: PlaybackService? = null
     private val pending = ArrayDeque<(PlaybackService) -> Unit>()
     private val loader = Executors.newSingleThreadExecutor()
+    private val updates = UpdateInstaller(this)
     private val sources by lazy { Sources(applicationContext) }
     private var bound = false
     private val connection = object : ServiceConnection {
@@ -73,6 +74,8 @@ class RustioActivity : NativeActivity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        updates.restore(state)
+        loader.execute { pruneInstalledUpdates(applicationContext) }
         window.setFormat(PixelFormat.RGBA_8888)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         editor = Editor(this) { text -> synchronized(edits) { edits.add(text) } }
@@ -94,6 +97,11 @@ class RustioActivity : NativeActivity() {
         }
         val intent = Intent(this, PlaybackService::class.java).setAction(PlaybackService.LOCAL_BIND)
         bound = bindService(intent, connection, Context.BIND_AUTO_CREATE)
+    }
+
+    override fun onSaveInstanceState(state: Bundle) {
+        updates.save(state)
+        super.onSaveInstanceState(state)
     }
 
     override fun onDestroy() {
@@ -172,6 +180,7 @@ class RustioActivity : NativeActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (updates.onResult(requestCode, resultCode)) return
         val backup = requestCode == PICK_IMPORT_BACKUP
         if (!backup && requestCode != PICK_IMPORT_FOLDER) return
         val selected = data?.data
@@ -233,6 +242,10 @@ class RustioActivity : NativeActivity() {
 
     fun buttons(left: String, right: String) = dispatch { it.buttons(left, right) }
     fun pollAction(): String? = service?.actions?.poll()
+
+    fun updateDirectory(): String = if (updates.supported) updates.directory.absolutePath else ""
+    fun installUpdate(versionCode: Int): Boolean = updates.start(versionCode)
+    fun pollUpdateInstall(): Int = updates.poll()
 
     fun openRelease(url: String): Boolean {
         if (isFinishing || isDestroyed) return false
