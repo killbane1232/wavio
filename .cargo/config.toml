@@ -1,0 +1,3 @@
+# reqwest 0.12 requires this opt-in for the HTTP/3 transport.
+[build]
+rustflags = ["--cfg", "reqwest_unstable"]

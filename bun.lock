@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "wavio-monorepo",
+      "name": "rustio-monorepo",
       "dependencies": {
         "eas-cli": "^27.9.0",
         "jest": "~30.5.2",

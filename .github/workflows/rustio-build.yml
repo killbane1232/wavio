@@ -1,0 +1,145 @@
+name: Rustio build
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '.cargo/**'
+      - '.github/workflows/rustio-*.yml'
+      - 'apps/native/**'
+      - 'apps/mobile/assets/**'
+      - 'apps/mobile/i18n/**'
+      - 'apps/mobile/modules/alac-decoder/**'
+      - 'apps/mobile/modules/http-stack/**'
+      - 'LICENSE.txt'
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      version:
+        value: ${{ jobs.metadata.outputs.version }}
+      code:
+        value: ${{ jobs.metadata.outputs.code }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTIO_REPOSITORY: ${{ github.repository }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  metadata:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      code: ${{ steps.version.outputs.code }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - id: version
+        run: python3 apps/native/scripts/release.py version >> "$GITHUB_OUTPUT"
+      - name: Test release scripts
+        run: |
+          for script in apps/native/scripts/*.sh; do bash -n "$script"; done
+          python3 -B -m unittest discover -s apps/native/scripts
+
+  macos:
+    needs: metadata
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      RUSTIO_VERSION: ${{ needs.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up stable Rust on Apple silicon
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Check formatting, lint and run native tests
+        working-directory: apps/native
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Compile Rustio
+        if: github.ref_type != 'tag' || vars.RUSTIO_RELEASE_MACOS == 'true'
+        working-directory: apps/native
+        run: cargo build --locked --release --bin rustio
+      - name: Package preview
+        if: github.ref_type != 'tag'
+        run: apps/native/scripts/package-macos.sh "$RUSTIO_VERSION" apps/native/target/release/rustio dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type != 'tag'
+        with:
+          name: Rustio-macos-arm64
+          path: dist/Rustio-*-macos-arm64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag' && vars.RUSTIO_RELEASE_MACOS == 'true'
+        with:
+          name: rustio-macos-bin
+          path: apps/native/target/release/rustio
+          if-no-files-found: error
+          retention-days: 2
+
+  android:
+    needs: metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTIO_VERSION: ${{ needs.metadata.outputs.version }}
+      NDK_VERSION: '28.2.13676358'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: '9.4.1'
+          cache-disabled: true
+      - name: Install Android SDK and Rust targets
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0" "ndk;$NDK_VERSION"
+          for name in ANDROID_NDK ANDROID_NDK_ROOT ANDROID_NDK_HOME; do
+            echo "$name=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          done
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build universal APK
+        env:
+          VARIANT: ${{ github.ref_type == 'tag' && 'Release' || 'Debug' }}
+        run: |
+          gradle --no-daemon -p apps/native/android -PrustioAbis=arm64-v8a,x86_64 ":app:assemble$VARIANT"
+          apk=(apps/native/android/app/build/outputs/apk/*/*.apk)
+          test "${#apk[@]}" = 1
+          for abi in arm64-v8a x86_64; do
+            unzip -t "${apk[0]}" "lib/$abi/librustio.so" "lib/$abi/libwavioalac.so"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type != 'tag'
+        with:
+          name: Rustio-android-dev
+          path: apps/native/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
+        with:
+          name: rustio-android-unsigned
+          path: apps/native/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 2

@@ -1,0 +1,47 @@
+[package]
+name = "rustio"
+version = "1.6.0"
+license = "MIT"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+eframe = { version = "0.32.3", default-features = false, features = ["android-native-activity", "default_fonts", "glow", "wayland", "x11"] }
+egui = "0.32.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+resvg = { version = "0.45", default-features = false }
+roxmltree = "0.20"
+percent-encoding = "2"
+base64 = "0.22"
+lofty = "0.22"
+ignore = "0.4"
+md5 = "0.7"
+rand = "0.8"
+ring = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "http3"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+url = "2"
+directories = "6"
+lru = "0.16"
+rustix = { version = "1", features = ["fs"] }
+time = { version = "0.3", features = ["parsing"] }
+symphonia = { version = "0.5.5", features = ["all"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+winit = { version = "0.30", features = ["android-native-activity"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = "0.3"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

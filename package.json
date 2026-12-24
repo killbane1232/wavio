@@ -1,5 +1,5 @@
 {
-  "name": "wavio-monorepo",
+  "name": "rustio-monorepo",
   "private": true,
   "license": "MIT",
   "packageManager": "bun@1.4.3",
@@ -10,6 +10,10 @@
     "apps/*"
   ],
   "scripts": {
+    "native:preview": "cargo run --locked --manifest-path apps/native/Cargo.toml",
+    "native:test": "cargo test --locked --manifest-path apps/native/Cargo.toml",
+    "native:lint": "cargo fmt --manifest-path apps/native/Cargo.toml --all -- --check && cargo clippy --locked --manifest-path apps/native/Cargo.toml --all-targets -- -D warnings",
+    "native:android": "./node_modules/@react-native/gradle-plugin/gradlew -p apps/native/android :app:assembleDebug",
     "mobile:start": "bun run --cwd apps/mobile start",
     "mobile:android": "bun run --cwd apps/mobile android",
     "mobile:ios": "bun run --cwd apps/mobile ios",

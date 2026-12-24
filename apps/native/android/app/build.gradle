@@ -1,0 +1,101 @@
+plugins {
+    id "com.android.application" version "9.2.1"
+}
+
+def nativeRoot = file("../..")
+def alac = file("../../../mobile/modules/alac-decoder/android/src/main")
+def abis = providers.gradleProperty("rustioAbis").orElse("arm64-v8a").get().tokenize(",")
+def media3 = "1.9.1"
+def rustioVersion = providers.environmentVariable("RUSTIO_VERSION").getOrElse(
+    (new File(nativeRoot, "Cargo.toml").text =~ /(?m)^version\s*=\s*"([^"]+)"/)[0][1]
+)
+if (!(rustioVersion ==~ /(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})/)) {
+    throw new GradleException("Expected a stable Rustio version X.Y.Z")
+}
+def (major, minor, patch) = rustioVersion.tokenize(".").collect { it.toInteger() }
+if (major > 2099 || rustioVersion == "0.0.0") {
+    throw new GradleException("Rustio version outside the Android versionCode range")
+}
+def rustioVersionCode = major * 1000000 + minor * 1000 + patch
+
+// Share only the platform transport. The Expo module, React client and cookie bridge
+// are intentionally excluded from the standalone Android service.
+def cronetSrc = layout.buildDirectory.dir("generated/cronet")
+def cronetSources = tasks.register("copyCronetSources", Sync) {
+    from("../../../mobile/modules/http-stack/android/src/main/java") {
+        include "**/CronetEngineHolder.kt", "**/CronetLease.kt", "**/CronetFailures.kt", "**/Http3Settings.kt"
+        filter { line -> line.replace("Wavio/", "Rustio/").replace("wavio_http_stack", "rustio_http_stack") }
+    }
+    into(cronetSrc)
+}
+
+android {
+    namespace = "io.github.killbane1232.rustio"
+    compileSdk = 37
+    ndkVersion = "28.2.13676358"
+    defaultConfig {
+        applicationId = "io.github.killbane1232.rustio"
+        minSdk = 26
+        targetSdk = 36
+        versionCode = rustioVersionCode
+        versionName = rustioVersion
+        ndk { abiFilters.addAll(abis) }
+    }
+    buildTypes {
+        debug {
+            applicationIdSuffix = ".dev"
+            manifestPlaceholders = [label: "Rustio Dev"]
+        }
+        release {
+            // The protected release job signs this APK after compilation.
+            manifestPlaceholders = [label: "Rustio"]
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    sourceSets {
+        main {
+            kotlin.directories.add(cronetSrc.get().asFile.absolutePath)
+            java.directories.add(new File(alac, "java").absolutePath)
+            kotlin.directories.add(new File(alac, "java").absolutePath)
+            jniLibs.directories.add(new File(alac, "jniLibs").absolutePath)
+        }
+    }
+    packaging {
+        jniLibs { useLegacyPackaging = true }
+    }
+}
+
+["debug", "release"].each { variant ->
+    def output = layout.buildDirectory.dir("generated/rust/${variant}").get().asFile
+    def cargo = tasks.register("cargo${variant.capitalize()}", Exec) {
+        workingDir nativeRoot
+        environment "RUSTIO_VERSION", rustioVersion
+        def targets = abis.collectMany { ["-t", it] }
+        commandLine(["cargo", "ndk", "-p", "26"] + targets +
+            ["-o", output.absolutePath, "build", "--locked", "--lib"] +
+            (variant == "release" ? ["--release"] : []))
+    }
+    android.sourceSets.named(variant) {
+        jniLibs.directories.add(output.absolutePath)
+    }
+    tasks.matching { it.name == "pre${variant.capitalize()}Build" }.configureEach {
+        dependsOn cargo, cronetSources
+    }
+}
+
+dependencies {
+    implementation "androidx.core:core:1.16.0"
+    implementation "androidx.media3:media3-session:$media3"
+    implementation "androidx.media3:media3-exoplayer:$media3"
+    implementation "androidx.media3:media3-exoplayer-hls:$media3"
+    implementation "androidx.media3:media3-exoplayer-dash:$media3"
+    implementation "androidx.media3:media3-datasource-okhttp:$media3"
+    implementation "androidx.media3:media3-decoder:$media3"
+    implementation "com.squareup.okhttp3:okhttp:4.12.0"
+    implementation "com.google.net.cronet:cronet-okhttp:0.1.2"
+    implementation "com.google.android.gms:play-services-cronet:18.1.1"
+    compileOnly "org.checkerframework:checker-qual:3.13.0"
+}

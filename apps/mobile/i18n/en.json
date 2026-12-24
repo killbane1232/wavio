@@ -2579,6 +2579,7 @@
 				"playNext": "Play next",
 				"addToQueue": "Add to queue",
 				"setBookmarkAt": "Set bookmark at {{time}}",
+				"bookmarks": "Bookmarks",
 				"bookmarkAdded": "Bookmark added",
 				"bookmarkRemoved": "Bookmark removed",
 				"goToArtist": "Go to artist",

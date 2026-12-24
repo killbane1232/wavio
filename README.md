@@ -1,4 +1,26 @@
-# Wavio
+# Rustio
+
+Rustio is a music player written in Rust for Android, with a macOS preview for Apple silicon. It plays music from Navidrome, OpenSubsonic, Jellyfin, WebDAV and local folders. The native interface includes search, playlists, a playback queue, lyrics and offline downloads.
+
+## Install and update
+
+Get the Android APK from [Rustio releases](https://github.com/killbane1232/wavio/releases). In the app, open **Settings → Updates** to check for a newer stable release or turn on daily checks. Rustio verifies the signed release information and opens the download in your browser.
+
+The Android release uses `io.github.killbane1232.rustio`. Install Rustio alongside Wavio or an older preview and sign in separately. Each app keeps its own private files.
+
+## Build and publish
+
+- The [native development guide](apps/native/README.md) covers macOS, Android, tests, supported features and remaining work.
+- The [release guide](apps/native/RELEASE.md) explains the GitHub Actions build, signing keys and publishing a release from a version tag.
+
+## Original Wavio project
+
+Rustio uses [Wavio](https://github.com/Joel-Mercier/wavio) as its design reference. The original [Expo client](apps/mobile) and [website](apps/landing) remain in this repository. The following documentation describes Wavio and its own downloads, integrations and development workflow.
+
+<details>
+<summary>Wavio documentation and credits</summary>
+
+## Wavio
 
 <p align="center">
 <img src="https://raw.githubusercontent.com/Joel-Mercier/wavio/refs/heads/main/wavio-banner-2400x1200.webp" alt="Wavio: Your music, your player, your way" width="100%">
@@ -333,3 +355,5 @@ If you like the app and absolutely want to support its development, you can dona
 
 - [Crowdin](https://crowdin.com) through their open-source program. Access to a higher tier of Crowdin's features has been granted to the project.
 - [Sentry](https://sentry.io) through their open-source program. Access to a higher tier of Sentry's features has been granted to the project.
+
+</details>
