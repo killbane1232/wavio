@@ -394,15 +394,13 @@ impl Rustio {
             );
         }
         let queued = &self.account.offline.queued;
-        if self.account.offline.enabled() || !queued.is_empty() || state.failed {
+        if self.account.offline.enabled() || !queued.is_empty() || state.failure.is_some() {
             if self.offline {
                 info(ui, &text(s, "extendedOfflinePausedOffline"));
             } else if !self.prefs.downloads.allow_download(false) {
                 info(ui, &text(s, "extendedOfflinePausedWifi"));
-            } else if state.no_space {
-                info(ui, &text(s, "extendedOfflinePausedDisk"));
-            } else if state.failed {
-                info(ui, &text(s, "extendedOfflineSyncError"));
+            } else if let Some(message) = &state.failure {
+                info(ui, message);
             }
         }
         if !queued.is_empty()
@@ -429,6 +427,9 @@ impl Rustio {
                     self.resync_downloads();
                 }
                 if let Some(t) = self.account.offline.queued.remove(i) {
+                    if self.transfers.retry_track.as_ref() == Some(&t.id) {
+                        self.transfers.clear_retry();
+                    }
                     self.downloading.remove(&t.id);
                     self.persist();
                 }
@@ -663,6 +664,30 @@ mod tests {
         assert_eq!(prefs.bitrate, 192);
         assert_eq!(prefs.cache_count, 10);
         assert_eq!(prefs.budget_mb, 250);
+    }
+
+    #[test]
+    fn cancelling_a_queued_retry_clears_the_error_and_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fixture(dir.path());
+        app.offline = false;
+        app.download(
+            Track {
+                id: "failed".into(),
+                title: "Retry track".into(),
+                ..Default::default()
+            },
+            false,
+        );
+        app.transfers.retry_track = Some("failed".into());
+        app.transfers.retry_at = Some(Instant::now() + Duration::from_secs(30));
+        app.transfers.failure = Some("HTTP 200 · JSON · Subsonic 70".into());
+        click(&mut app, "Downloading for offline");
+        click(&mut app, "Retry track");
+        assert!(app.account.offline.queued.is_empty());
+        assert!(app.transfers.retry_track.is_none());
+        assert!(app.transfers.retry_at.is_none());
+        assert!(app.transfers.failure.is_none());
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod scan;
 mod webdav;
 
 use crate::backend::{Album, Artist, Library as Catalog, Track};
+pub use downloads::DownloadError;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};

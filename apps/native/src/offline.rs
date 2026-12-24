@@ -147,14 +147,22 @@ pub struct Transfers {
     pub next_sync: Option<Instant>,
     pub force: bool,
     pub total: usize,
-    pub failed: bool,
-    pub no_space: bool,
+    pub failure: Option<String>,
+    pub retry_track: Option<String>,
     pub cache_key: Option<(Vec<String>, String, u32, u64)>,
     pub cache_generation: Arc<()>,
     pub cache_stats: (usize, u64),
     pub replaying: bool,
     pub next_replay: Option<Instant>,
     pub retry_at: Option<Instant>,
+}
+
+impl Transfers {
+    pub fn clear_retry(&mut self) {
+        self.failure = None;
+        self.retry_track = None;
+        self.retry_at = None;
+    }
 }
 
 pub fn own_playlist(p: &Playlist, username: &str) -> bool {

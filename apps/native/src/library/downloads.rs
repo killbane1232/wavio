@@ -18,6 +18,21 @@ use url::Url;
 
 pub(super) const COVER_LIMIT: u64 = 12 * 1024 * 1024;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DownloadError {
+    Document {
+        kind: &'static str,
+        code: Option<u32>,
+    },
+    Other(String),
+}
+
+impl<T: Into<String>> From<T> for DownloadError {
+    fn from(value: T) -> Self {
+        Self::Other(value.into())
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Downloads {
     dir: PathBuf,
@@ -234,6 +249,7 @@ fn asf_rate(mut file: File) -> Option<u32> {
 
 fn audio_request(stream: &Stream) -> Result<reqwest::blocking::Response, String> {
     let client = Client::builder()
+        .user_agent(format!("Rustio/{}", crate::release::VERSION))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(1800))
         .redirect(Policy::none())
@@ -248,16 +264,92 @@ fn audio_request(stream: &Stream) -> Result<reqwest::blocking::Response, String>
     if response.status() != StatusCode::OK {
         return Err(format!("Download failed (HTTP {})", response.status()));
     }
-    let mime = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_lowercase();
-    if mime.starts_with("text/") || mime.contains("json") || mime.contains("xml") {
-        return Err("The server returned a document instead of audio".into());
-    }
     Ok(response)
+}
+
+fn json_error(body: &[u8]) -> Option<u32> {
+    let response: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let code = &response["subsonic-response"]["error"]["code"];
+    code.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| code.as_str()?.parse().ok())
+}
+
+fn xml_error(body: &[u8]) -> Option<u32> {
+    let doc = roxmltree::Document::parse(std::str::from_utf8(body).ok()?).ok()?;
+    let root = doc.root_element();
+    if !root.has_tag_name("subsonic-response") {
+        return None;
+    }
+    root.children()
+        .find(|node| node.has_tag_name("error"))?
+        .attribute("code")?
+        .parse()
+        .ok()
+}
+
+fn audio_header(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"ID3") {
+        return bytes.len() >= 10
+            && matches!(bytes[3], 2..=4)
+            && bytes[6..10].iter().all(|n| *n < 128);
+    }
+    // Lofty's quick probe also accepts the text "MAC" and the UTF-16LE BOM.
+    !bytes.starts_with(b"\xff\xfe")
+        && FileType::from_buffer(bytes).is_some()
+        && bytes
+            .iter()
+            .take(64)
+            .any(|b| matches!(b, 0..=8 | 14..=31 | 127..=255))
+}
+
+fn checked_audio(mut input: impl Read, mime: &str) -> Result<impl Read, DownloadError> {
+    // Subsonic failures can arrive with HTTP 200. Replay the prefix through
+    // the same copy as the rest of the response, even for chunked streams.
+    let mut prefix = Vec::new();
+    input
+        .by_ref()
+        .take(8192)
+        .read_to_end(&mut prefix)
+        .map_err(error)?;
+    let body = prefix
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(&prefix)
+        .trim_ascii_start();
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let starts = |tag: &[u8]| {
+        body.get(..tag.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(tag))
+    };
+    let (kind, code) = match body.first() {
+        Some(b'{' | b'[') => ("JSON", json_error(body)),
+        Some(b'<') if starts(b"<html") || starts(b"<!doctype html") => ("HTML", None),
+        Some(b'<')
+            if mime == "text/html" && !starts(b"<?xml") && !starts(b"<subsonic-response") =>
+        {
+            ("HTML", None)
+        }
+        Some(b'<') => ("XML", xml_error(body)),
+        _ => {
+            let kind = match mime.as_str() {
+                "text/html" => Some("HTML"),
+                _ if mime.ends_with("json") => Some("JSON"),
+                _ if mime.ends_with("xml") => Some("XML"),
+                _ if mime.starts_with("text/") => Some("text"),
+                _ => None,
+            };
+            let Some(kind) = kind.filter(|_| !audio_header(&prefix)) else {
+                return Ok(io::Cursor::new(prefix).chain(input));
+            };
+            (kind, None)
+        }
+    };
+    Err(DownloadError::Document { kind, code })
 }
 
 impl Downloads {
@@ -477,7 +569,7 @@ impl Downloads {
         cover: Option<&[u8]>,
         max: u64,
         active: impl Fn() -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), DownloadError> {
         if !active() {
             return Err("Cancelled".into());
         }
@@ -486,13 +578,21 @@ impl Downloads {
         if length.is_some_and(|n| n > max) {
             return Err("Prefetch budget exceeded".into());
         }
+        let mime = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
         let input = Cancellable {
             stream: response,
             active: &active,
             remaining: max,
         };
+        let input = checked_audio(input, &mime)?;
         self.store_record(record, input, length, cover, &active)
-            .map_err(error)
+            .map_err(error)?;
+        Ok(())
     }
 }
 
@@ -726,7 +826,7 @@ impl Library {
         owner: Owner,
         format: String,
         active: impl Fn() -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), DownloadError> {
         if self.stores().any(|s| s.lookup(&track.id).is_some()) {
             if owner == Owner::User {
                 self.reassign(&track.id, owner)?;
@@ -803,7 +903,7 @@ impl Library {
         max: u64,
         profile: (&str, u32),
         active: impl Fn() -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), DownloadError> {
         if !active() || !self.room_for_download(true) {
             return Ok(());
         }
@@ -902,6 +1002,71 @@ mod tests {
     use super::*;
 
     const ICON: &[u8] = include_bytes!("../../../mobile/assets/images/favicon.png");
+
+    #[test]
+    fn download_rejects_error_bodies_even_under_audio_headers_without_exposing_server_text() {
+        let json = br#"  {"subsonic-response":{"status":"failed","error":{"code":70,"message":"private URL"}}}"#;
+        let xml = br#"<?xml version="1.0"?><subsonic-response xmlns="http://subsonic.org/restapi" status="failed"><error code="50" message="private path"/></subsonic-response>"#;
+        for (mime, body, kind, code) in [
+            (
+                "application/json; charset=utf-8",
+                json.as_slice(),
+                "JSON",
+                Some(70),
+            ),
+            ("audio/mpeg", json.as_slice(), "JSON", Some(70)),
+            ("application/octet-stream", xml.as_slice(), "XML", Some(50)),
+            (
+                "",
+                b"\xef\xbb\xbf \r\n<!DOCTYPE html><html>private cookie",
+                "HTML",
+                None,
+            ),
+            ("Text/Plain; charset=UTF-8", b"private text", "text", None),
+            ("text/plain", b"ID3 tag is corrupt", "text", None),
+            ("text/plain", b"MAC address unknown", "text", None),
+            ("application/xml", b"\xff\xfe<\0?\0x\0m\0l\0", "XML", None),
+            ("application/problem+json", b"{bad", "JSON", None),
+        ] {
+            assert_eq!(
+                checked_audio(body, mime).err(),
+                Some(DownloadError::Document { kind, code })
+            );
+        }
+    }
+
+    #[test]
+    fn download_replays_the_entire_prefix_and_keeps_cancellation_and_budget_checks() {
+        let mut bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+        bytes.extend((0..18000).map(|i| (i % 251) as u8));
+        for (mime, body) in [
+            ("text/plain", bytes.clone()),
+            ("application/json", flac_metadata(false)),
+            ("audio/mpeg; name=notes.xml", b"opaque bytes".to_vec()),
+        ] {
+            let mut output = Vec::new();
+            checked_audio(body.as_slice(), mime)
+                .unwrap()
+                .read_to_end(&mut output)
+                .unwrap();
+            assert_eq!(output, body);
+        }
+        let reader = |active, remaining| Cancellable {
+            stream: bytes.as_slice(),
+            active: move || active,
+            remaining,
+        };
+        assert_eq!(
+            checked_audio(reader(false, 20000), "").err(),
+            Some("Cancelled".into())
+        );
+        assert_eq!(
+            checked_audio(reader(true, 128), "").err(),
+            Some("Prefetch budget exceeded".into())
+        );
+        let mut checked = checked_audio(reader(true, 10000), "").unwrap();
+        assert!(io::copy(&mut checked, &mut io::sink()).is_err());
+    }
 
     // FLAC metadata blocks only. No samples, playback or external media.
     fn flac_metadata(tagged: bool) -> Vec<u8> {

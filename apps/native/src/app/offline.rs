@@ -1,38 +1,51 @@
 use super::playback::public_stream;
 use super::*;
-use crate::offline::{self, CachePolicy, Change, Owner, Settings, Task};
+use crate::library::DownloadError;
+use crate::offline::{self, CachePolicy, Change, Owner, Task};
 use crate::platform;
 use crate::storage::LocalPlaylist;
 use std::sync::Weak;
+
+fn download_failure(strings: &Strings, title: &str, error: DownloadError) -> String {
+    let reason = match error {
+        DownloadError::Document { kind, code } => {
+            let detail = match code.and_then(|n| strings.subsonic_error(n)) {
+                Some(reason) => reason,
+                None if kind == "HTML" => strings.t("localIndexing.errors.notSupported"),
+                None => strings.t("tracks.downloadErrorMessage"),
+            };
+            let code = code.map(|n| format!(" · Subsonic {n}")).unwrap_or_default();
+            format!("{detail}\nHTTP 200 · {kind}{code}")
+        }
+        DownloadError::Other(message) if message == "Storage full" => strings
+            .t("settings.offlineSettings.extendedOfflinePausedDisk")
+            .to_owned(),
+        DownloadError::Other(message) => message,
+    };
+    if title.is_empty() {
+        return reason;
+    }
+    format!("{title}\n{reason}")
+}
 
 fn transfer(
     c: &Catalog,
     track: Track,
     direct: Option<String>,
-    settings: &Settings,
+    quality: (String, u32),
+    wifi_only: bool,
     owner: Owner,
     token: Weak<()>,
-) -> Result<(), String> {
-    let valid = || token.strong_count() > 0 && (!settings.wifi_only || platform::network().wifi());
+) -> Result<(), DownloadError> {
+    let valid = || token.strong_count() > 0 && (!wifi_only || platform::network().wifi());
     if !valid() {
         return Err("Cancelled".into());
     }
-    let mut file_format = "raw";
+    let (format, bitrate) = quality;
     let stream = if let Some(url) = direct {
         public_stream(&url)
     } else if let Some(client) = &c.client {
-        let format = if track.spoken() {
-            "raw"
-        } else {
-            &settings.format
-        };
-        let bitrate = if matches!(format, "raw" | "flac") {
-            0
-        } else {
-            settings.bitrate
-        };
-        file_format = format;
-        Some(client.download_as(&track.id, format, bitrate))
+        Some(client.download_as(&track.id, &format, bitrate))
     } else {
         c.files.stream(&track)
     }
@@ -46,14 +59,8 @@ fn transfer(
             }
         })
     });
-    c.files.download(
-        track,
-        &stream,
-        art.as_deref(),
-        owner,
-        file_format.into(),
-        valid,
-    )
+    c.files
+        .download(track, &stream, art.as_deref(), owner, format, valid)
 }
 
 impl Rustio {
@@ -81,10 +88,8 @@ impl Rustio {
         self.transfers.plan.clear();
         self.transfers.total = 0;
         self.transfers.force = true;
-        self.transfers.retry_at = None;
         self.transfers.next_sync = None;
-        self.transfers.failed = false;
-        self.transfers.no_space = false;
+        self.transfers.clear_retry();
     }
 
     pub fn download_collection(&mut self, tracks: &[Track]) {
@@ -204,7 +209,8 @@ impl Rustio {
             }
             return;
         }
-        if self.account.offline.cleanup && !self.transfers.force && !self.transfers.failed {
+        if self.account.offline.cleanup && !self.transfers.force && self.transfers.failure.is_none()
+        {
             self.account.offline.cleanup = false;
             self.persist();
         }
@@ -246,8 +252,7 @@ impl Rustio {
                         transfers.force = false;
                         transfers.total = plan.len();
                         transfers.plan = plan;
-                        transfers.failed = false;
-                        transfers.no_space = false;
+                        transfers.failure = None;
                         transfers.next_sync = Some(
                             Instant::now()
                                 + Duration::from_secs(if app.account.offline.library {
@@ -258,7 +263,11 @@ impl Rustio {
                         );
                     }
                     Err(_) => {
-                        transfers.failed = true;
+                        transfers.failure = Some(
+                            app.strings
+                                .t("settings.offlineSettings.extendedOfflineSyncError")
+                                .to_owned(),
+                        );
                         transfers.next_sync = Some(Instant::now() + Duration::from_secs(60));
                     }
                 }
@@ -271,8 +280,35 @@ impl Rustio {
             Task::Save(t, owner) => (t.id.clone(), *owner == Owner::User, t.title.clone()),
             Task::Release(id) | Task::Reassign(id, _) => (id.clone(), false, String::new()),
         };
-        let settings = self.prefs.downloads.clone();
+        let settings = &self.prefs.downloads;
+        let wifi_only = settings.wifi_only;
         let direct = self.account.streams.get(&id).cloned();
+        let format = match &task {
+            Task::Save(t, _) if !t.spoken() && direct.is_none() && c.client.is_some() => {
+                settings.format.as_str()
+            }
+            _ => "raw",
+        };
+        let bitrate = if matches!(format, "raw" | "flac") {
+            0
+        } else {
+            settings.bitrate
+        };
+        let quality = (format.to_owned(), bitrate);
+        let mut label: String = notice
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect();
+        if format != "raw" {
+            label.push_str(&format!(" · {}", format.to_ascii_uppercase()));
+            if bitrate > 0 {
+                let rate = self
+                    .t("settings.streamingSettings.audioQualityKbps")
+                    .replace("{{bitrate}}", &bitrate.to_string());
+                label.push_str(&format!(" {rate}"));
+            }
+        }
         let token = Arc::downgrade(&self.transfers.generation);
         let weak = token.clone();
         self.transfers.active = true;
@@ -281,19 +317,21 @@ impl Rustio {
             Group::Transfers,
             move || {
                 if weak.strong_count() == 0 {
-                    return Err("Cancelled".to_owned());
+                    return Err(DownloadError::from("Cancelled"));
                 }
                 match task {
-                    Task::Save(t, owner) => transfer(&c, *t, direct, &settings, owner, weak),
-                    Task::Release(id) => c.files.release(&id, true),
-                    Task::Reassign(id, owner) => c.files.reassign(&id, owner),
+                    Task::Save(t, owner) => {
+                        transfer(&c, *t, direct, quality, wifi_only, owner, weak)
+                    }
+                    Task::Release(id) => c.files.release(&id, true).map_err(Into::into),
+                    Task::Reassign(id, owner) => c.files.reassign(&id, owner).map_err(Into::into),
                 }
             },
             move |app, result| {
                 app.transfers.active = false;
                 app.downloading.remove(&id);
                 let cancelled = token.strong_count() == 0
-                    || result.as_ref().err().is_some_and(|e| e == "Cancelled");
+                    || matches!(&result, Err(DownloadError::Other(e)) if e == "Cancelled");
                 if manual && !cancelled && result.is_ok() {
                     app.account.offline.queued.pop_front();
                     app.transfers.queue_dirty = true;
@@ -303,17 +341,11 @@ impl Rustio {
                     );
                 }
                 if manual && app.account.offline.queued.iter().any(|t| t.id == id) {
-                    app.downloading.insert(id);
+                    app.downloading.insert(id.clone());
                 }
-                if let Err(message) = result {
+                if let Err(error) = result {
                     if !cancelled {
-                        app.transfers.failed = true;
-                        app.transfers.no_space = message == "Storage full";
-                        app.transfers.retry_at = Some(Instant::now() + Duration::from_secs(30));
-                        if manual {
-                            app.tell(message);
-                            app.account.offline.queued.rotate_left(1);
-                        }
+                        app.transfer_failed(manual.then_some(id), &label, error);
                     }
                     if !manual {
                         app.transfers.force = true;
@@ -321,13 +353,43 @@ impl Rustio {
                     }
                     return;
                 }
-                app.transfers.failed = false;
-                app.transfers.no_space = false;
+                app.transfers.clear_retry();
                 if manual || app.transfers.plan.len().is_multiple_of(20) {
                     app.refresh_downloads();
                 }
             },
         );
+    }
+
+    fn transfer_failed(&mut self, manual_id: Option<String>, label: &str, error: DownloadError) {
+        let retrying = self.transfers.retry_track == manual_id;
+        self.transfers.retry_track = manual_id;
+        let manual = self.transfers.retry_track.is_some();
+        if manual
+            && !retrying
+            && matches!(
+                error,
+                DownloadError::Document {
+                    code: None | Some(0),
+                    ..
+                }
+            )
+        {
+            self.transfers.failure = None;
+            self.transfers.retry_at = Some(Instant::now() + Duration::from_secs(2));
+            return;
+        }
+        let message = download_failure(&self.strings, label, error);
+        self.transfers.failure = Some(format!(
+            "{message}\n{}",
+            self.t("settings.offlineSettings.extendedOfflineSyncError")
+        ));
+        self.transfers.retry_at = Some(Instant::now() + Duration::from_secs(30));
+        if manual {
+            self.tell(message);
+            self.account.offline.queued.rotate_left(1);
+            self.transfers.queue_dirty = true;
+        }
     }
 
     pub fn trim_prefetch(&mut self, clear: bool) {
@@ -540,5 +602,96 @@ impl Rustio {
                 app.persist();
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intermittent_document_gets_one_retry_at_the_front_then_stays_queued() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Rustio::new(Context::default(), root.path().into(), "ru");
+        for id in ["first", "second"] {
+            app.account.offline.queued.push_back(Track {
+                id: id.into(),
+                ..Default::default()
+            });
+        }
+        let fail = |app: &mut Rustio| {
+            app.transfer_failed(
+                Some("first".into()),
+                "Track · MP3 256",
+                DownloadError::Document {
+                    kind: "JSON",
+                    code: Some(0),
+                },
+            );
+        };
+        let before = Instant::now();
+        fail(&mut app);
+        assert_eq!(app.account.offline.queued[0].id, "first");
+        assert_eq!(app.transfers.retry_track.as_deref(), Some("first"));
+        assert!(app.transfers.retry_at.unwrap() >= before + Duration::from_secs(2));
+        assert!(app.notice.is_none());
+        fail(&mut app);
+        assert!(app.transfers.retry_at.unwrap() >= before + Duration::from_secs(30));
+        assert_eq!(app.account.offline.queued[0].id, "second");
+        assert_eq!(app.account.offline.queued[1].id, "first");
+        assert!(app.transfers.queue_dirty);
+        assert!(app.notice.as_ref().unwrap().0.contains("Subsonic 0"));
+        assert!(
+            app.transfers
+                .failure
+                .as_ref()
+                .unwrap()
+                .contains("Track · MP3 256")
+        );
+    }
+
+    #[test]
+    fn specific_server_error_is_readable_on_a_phone_without_an_immediate_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Rustio::new(Context::default(), root.path().into(), "ru");
+        app.account.offline.queued.push_back(Track {
+            id: "gone".into(),
+            ..Default::default()
+        });
+        let before = Instant::now();
+        app.transfer_failed(
+            Some("gone".into()),
+            "Мой трек · MP3 256 кбит/c",
+            DownloadError::Document {
+                kind: "JSON",
+                code: Some(70),
+            },
+        );
+        assert!(app.transfers.retry_at.unwrap() >= before + Duration::from_secs(30));
+        let message = app.notice.as_ref().unwrap().0.clone();
+        assert!(message.contains("Мой трек"));
+        assert!(message.contains("не найдены"));
+        assert!(message.contains("HTTP 200 · JSON · Subsonic 70"));
+        let output = app.ctx.clone().run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320., 640.),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+        let notice = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == message => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!notice.galley.elided);
+        assert!(notice.galley.rows.len() >= 3);
+        assert!(notice.galley.size().x <= 260.);
     }
 }

@@ -79,6 +79,15 @@ impl Strings {
         })
     }
 
+    pub fn subsonic_error(&self, code: u32) -> Option<&str> {
+        let key = code.to_string();
+        [&self.0, &ENGLISH].into_iter().find_map(|root| {
+            root["openSubsonic"]["errorCodes"][&key]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+        })
+    }
+
     pub fn t<'a>(&'a self, key: &'a str) -> &'a str {
         for root in [&self.0, &ENGLISH] {
             let mut item = if key.starts_with("auth.") {

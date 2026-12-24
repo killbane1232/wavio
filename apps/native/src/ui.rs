@@ -221,13 +221,22 @@ impl Rustio {
                     }
                 }
                 if let Some((text, _)) = &self.notice {
-                    let box_rect = Rect::from_center_size(
-                        r.center_bottom() - vec2(0., 80.),
-                        vec2((r.width() - 36.).min(480.), 52.),
-                    );
+                    let width = (r.width() - 36.).min(480.);
+                    let mut job =
+                        text::LayoutJob::simple(text.clone(), font(14., true), WHITE, width - 24.);
+                    job.halign = Align::Center;
+                    job.wrap.max_rows = 6;
+                    let galley = ui.painter().layout_job(job);
+                    let height = (galley.size().y + 22.).max(52.);
+                    let box_rect = Align2::CENTER_BOTTOM
+                        .anchor_size(r.center_bottom() - vec2(0., 54.), vec2(width, height));
                     ui.painter()
                         .rect_filled(box_rect, 10, Color32::from_gray(60));
-                    center(ui, part(box_rect, 10., 10.), text, 14., true, WHITE);
+                    ui.painter().galley(
+                        box_rect.center() - galley.rect.center().to_vec2(),
+                        galley,
+                        WHITE,
+                    );
                 }
                 if let Some(sheet) = self.nav.sheet.clone() {
                     let id = match &sheet {
